@@ -1916,8 +1916,8 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         }
 
         Integer status = preOrder.getStatus();
-        if (PreOrderStatus.CANCELLED.getCode() == status) {
-            log.warn("[支付拒绝] 预订单已取消，tempId:{}", tempId);
+        if (PreOrderStatus.CANCELLED.getCode() == status || PreOrderStatus.CANCELLING.getCode() == status) {
+            log.warn("[支付拒绝] 预订单已取消或取消处理中，tempId:{}, status:{}", tempId, status);
             return Result.fail(AppMessages.ORDER_CANCELLED);
         }
 

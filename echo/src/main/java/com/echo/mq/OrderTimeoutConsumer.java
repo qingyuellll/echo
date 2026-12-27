@@ -1,5 +1,10 @@
 package com.echo.mq;
 
+import cn.hutool.core.util.StrUtil;
+import cn.hutool.json.JSONObject;
+import cn.hutool.json.JSONUtil;
+import com.echo.component.OrderTimeoutCompensator;
+import com.echo.component.ShowCacheInvalidator;
 import com.echo.entity.PreOrder;
 import com.echo.entity.Ticket;
 import com.echo.enums.PreOrderStatus;
@@ -7,12 +12,12 @@ import com.echo.monitor.OrderMetricsService;
 import com.echo.service.IPreOrderService;
 import com.echo.service.ISeatService;
 import com.echo.service.ITicketService;
-import com.echo.service.ITicketOrderService;
 import com.echo.utils.MqConstants;
 import com.echo.utils.RedisConstants;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
 import org.apache.rocketmq.client.consumer.DefaultMQPushConsumer;
+import org.apache.rocketmq.common.message.MessageExt;
+import org.apache.rocketmq.spring.annotation.RocketMQMessageListener;
 import org.apache.rocketmq.spring.core.RocketMQListener;
 import org.apache.rocketmq.spring.core.RocketMQPushConsumerLifecycleListener;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -21,14 +26,22 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.Resource;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 
 /**
  * 订单超时自动取消消费者(RocketMQ Clustering模式)
  * <p>
- * 消费延时消息，自动取消超时未支付订单并回滚库存和释放座位
+ * 消费延时消息，自动取消超时未支付订单并回滚库存、释放座位、清理缓存。
+ * <p>
+ * 重试与幂等设计：
+ * 1. 消息体为空、JSON解析失败、缺少tempId/orderId属于永久性错误，记录指标后确认消费成功；
+ * 2. 数据库与Redis瞬时异常向上抛出，容器返回RECONSUME_LATER触发重试，3次后进入死信队列；
+ * 3. 秒杀库存回滚由幂等Lua脚本执行，同一预订单重复回滚直接返回幂等命中；
+ * 4. MySQL侧采用两阶段补偿：状态0→5并归还普通库存与座位在单事务提交，Redis回滚完成后删除预订单行；
+ * 5. 重试读到状态5时跳过已完成的MySQL资源归还，仅续做Redis回滚与预订单删行；
+ * 6. 提交后的座位锁释放、缓存清理为软清理，依赖TTL与定时补偿兜底。
  *
  * @author tulip
  */
@@ -39,8 +52,13 @@ import java.util.Map;
         topic = MqConstants.ORDER_TIMEOUT_TOPIC,
         consumerGroup = MqConstants.ORDER_TIMEOUT_CONSUMER_GROUP
 )
-public class OrderTimeoutConsumer implements RocketMQListener<Map<String, Object>>,
+public class OrderTimeoutConsumer implements RocketMQListener<MessageExt>,
         RocketMQPushConsumerLifecycleListener {
+
+    /** 秒杀票类型标识 */
+    private static final int TICKET_TYPE_SECKILL = 1;
+    /** 秒杀库存回滚幂等Key前缀 */
+    private static final String SECKILL_ROLLBACK_IDEM_KEY = "seckill:rollback:done:";
 
     @Override
     public void prepareStart(DefaultMQPushConsumer consumer) {
@@ -48,11 +66,11 @@ public class OrderTimeoutConsumer implements RocketMQListener<Map<String, Object
         consumer.setMaxReconsumeTimes(3);
     }
 
-    /** 预订单服务(查询/更新/删除预订单) */
+    /** 预订单服务(查询预订单) */
     @Resource
     private IPreOrderService preOrderService;
 
-    /** 座位服务(查询/释放座位) */
+    /** 座位服务(释放座位锁) */
     @Resource
     private ISeatService seatService;
 
@@ -60,17 +78,21 @@ public class OrderTimeoutConsumer implements RocketMQListener<Map<String, Object
     @Resource
     private ITicketService ticketService;
 
-    /** 订单服务(普通票库存回滚) */
+    /** 超时取消事务组件(MySQL侧单事务补偿) */
     @Resource
-    private ITicketOrderService ticketOrderService;
+    private OrderTimeoutCompensator orderTimeoutCompensator;
 
-    /** Redis字符串操作模板(秒杀库存回滚) */
+    /** 演出缓存失效器(提交后清理演出详情与票种缓存) */
+    @Resource
+    private ShowCacheInvalidator showCacheInvalidator;
+
+    /** Redis字符串操作模板(秒杀库存回滚/缓存清理) */
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
-    /** 秒杀库存回滚Lua脚本(原子操作) */
+    /** 秒杀库存幂等回滚Lua脚本 */
     @Resource
-    private DefaultRedisScript<Long> seckillRollbackScript;
+    private DefaultRedisScript<Long> seckillRollbackIdempotentScript;
 
     /** 订单指标监控服务(可选，用于记录超时处理指标) */
     @Resource
@@ -79,28 +101,30 @@ public class OrderTimeoutConsumer implements RocketMQListener<Map<String, Object
     /**
      * 处理超时订单消息
      * <p>
-     * 核心流程：三重防护校验 → 乐观锁取消 → 分策略回滚库存 → 释放座位 → 清理缓存
+     * 核心流程：解析消息 → 校验参数 → 查询预订单 → 秒杀库存幂等回滚 → MySQL单事务取消 → 提交后清理
      *
-     * @param message 超时订单消息(Map格式，包含tempId/orderId/userId/ticketId)
+     * @param rawMessage RocketMQ原始消息
      */
     @Override
-    public void onMessage(Map<String, Object> message) {
+    public void onMessage(MessageExt rawMessage) {
         long startTime = System.currentTimeMillis();
 
-        String tempId = (String) message.get("tempId");
-        String orderId = (String) message.get("orderId");
-        Long userId = message.get("userId") != null ? Long.valueOf(message.get("userId").toString()) : null;
-        Long ticketId = message.get("ticketId") != null ? Long.valueOf(message.get("ticketId").toString()) : null;
+        JSONObject payload = parsePayload(rawMessage);
+        if (payload == null) {
+            return;
+        }
 
-        log.info("[超时订单] 收到延时消息 - tempId:{}, userId:{}, ticketId:{}", tempId, userId, ticketId);
-
-        if (tempId == null && orderId == null) {
-            log.error("[超时订单] 消息缺少tempId和orderId字段，忽略");
+        String tempId = payload.getStr("tempId");
+        String orderId = payload.getStr("orderId");
+        if (StrUtil.isBlank(tempId) && StrUtil.isBlank(orderId)) {
+            log.error("[超时订单] 消息缺少tempId和orderId字段，确认消费成功");
             recordFailMetrics("unknown", "缺少tempId/orderId", startTime);
             return;
         }
 
-        String preOrderId = (tempId != null) ? tempId : orderId;
+        String preOrderId = StrUtil.isNotBlank(tempId) ? tempId : orderId;
+        log.info("[超时订单] 收到延时消息 - preOrderId:{}, userId:{}, ticketId:{}",
+                preOrderId, payload.getLong("userId"), payload.getLong("ticketId"));
 
         try {
             PreOrder preOrder = queryAndValidatePreOrder(preOrderId);
@@ -109,35 +133,76 @@ public class OrderTimeoutConsumer implements RocketMQListener<Map<String, Object
                 return;
             }
 
-            boolean claimed = cancelOrderByOptimisticLock(preOrderId);
-            if (!claimed) {
+            Long ticketId = preOrder.getTicketId();
+            Long userId = preOrder.getUserId();
+            Integer quantity = resolveQuantity(preOrder);
+
+            // 第一阶段：抢占取消处理中状态(0→5)并归还MySQL侧资源(普通库存+座位)，单事务提交
+            OrderTimeoutCompensator.BeginResult beginResult =
+                    orderTimeoutCompensator.beginCancel(preOrder);
+            if (!beginResult.proceed()) {
                 recordSuccessMetrics(startTime, preOrderId, "幂等拦截");
                 return;
             }
 
-            Integer quantity = resolveQuantity(preOrder);
+            // 第二阶段：秒杀票 Redis 库存幂等回滚，重复重试由幂等Key吸收
+            rollbackSeckillStockIdempotent(ticketId, userId, preOrderId, quantity);
 
-            rollbackResources(ticketId, userId, preOrderId, quantity, preOrder);
+            // 第二阶段收尾：删除取消处理中的预订单行，行已删除按幂等完成
+            orderTimeoutCompensator.completeCancel(preOrderId);
 
-            cleanupAfterCancellation(preOrderId);
+            cleanupAfterCommit(preOrder, beginResult.releasedSeatIds());
 
-            log.info("[超时订单] 处理完成 - preOrderId:{}, ticketId:{}", preOrderId, ticketId);
+            log.info("[超时订单] 处理完成 - preOrderId:{}, ticketId:{}, 释放座位数:{}",
+                    preOrderId, ticketId, beginResult.releasedSeatIds().size());
             recordSuccessMetrics(startTime, preOrderId, "成功");
 
         } catch (Exception e) {
-            log.error("[超时订单] 处理异常 - preOrderId:{}, error:{}", preOrderId, e.getMessage(), e);
+            boolean retryable = isRetryable(e);
+            log.error("[超时订单] 处理失败 - preOrderId:{}, retryable:{}, error:{}",
+                    preOrderId, retryable, e.getMessage(), e);
             recordFailMetrics(preOrderId, e.getMessage(), startTime);
+            if (retryable) {
+                // 抛出到监听器容器之外，容器返回 RECONSUME_LATER 触发 Broker 重试
+                throw new RuntimeException("超时订单处理失败，触发MQ重试", e);
+            }
+            log.warn("[超时订单] 不可重试异常，确认消费成功 - preOrderId:{}", preOrderId);
         }
     }
 
     /**
-     * 查询预订单并验证状态(三重防护的前两道)
-     * <p>
-     * 第一道：查询预订单是否存在
-     * 第二道：验证状态是否为待支付
+     * 解析原始消息体。
+     * 消息体为空或 JSON 格式非法属于永久性错误，记录指标后返回 null，消费位点正常提交。
+     */
+    private JSONObject parsePayload(MessageExt rawMessage) {
+        if (rawMessage == null || rawMessage.getBody() == null || rawMessage.getBody().length == 0) {
+            log.error("[超时订单] 消息体为空，确认消费成功");
+            recordFailMetrics("unknown", "消息体为空", System.currentTimeMillis());
+            return null;
+        }
+        try {
+            String body = new String(rawMessage.getBody(), StandardCharsets.UTF_8);
+            if (StrUtil.isBlank(body)) {
+                log.error("[超时订单] 消息体为空白，确认消费成功，msgId:{}", rawMessage.getMsgId());
+                recordFailMetrics("unknown", "消息体为空白", System.currentTimeMillis());
+                return null;
+            }
+            return JSONUtil.parseObj(body);
+        } catch (Exception e) {
+            log.error("[超时订单] 消息体解析失败，确认消费成功，msgId:{}, error:{}",
+                    rawMessage.getMsgId(), e.getMessage());
+            recordFailMetrics("unknown", "消息体解析失败", System.currentTimeMillis());
+            return null;
+        }
+    }
+
+    /**
+     * 查询预订单并验证状态。
+     * 待支付(0)进入首次补偿；取消处理中(5)说明前一次补偿已完成MySQL资源归还，继续执行后续步骤；
+     * 其他状态或已删除表示已被支付、用户取消等流程处理完成。
      *
      * @param preOrderId 预订单ID
-     * @return 预订单实体(如果验证通过), null(如果验证失败)
+     * @return 预订单实体(待支付或取消处理中), null(已处理完成)
      */
     private PreOrder queryAndValidatePreOrder(String preOrderId) {
         PreOrder preOrder = preOrderService.getById(preOrderId);
@@ -147,9 +212,13 @@ public class OrderTimeoutConsumer implements RocketMQListener<Map<String, Object
             return null;
         }
 
-        if (PreOrderStatus.PENDING_PAYMENT.getCode() != preOrder.getStatus()) {
-            log.info("[超时订单] 预订单状态非待支付（status={}），跳过 - preOrderId:{}",
-                    preOrder.getStatus(), preOrderId);
+        Integer status = preOrder.getStatus();
+        boolean processable = status != null
+                && (status == PreOrderStatus.PENDING_PAYMENT.getCode()
+                || status == PreOrderStatus.CANCELLING.getCode());
+        if (!processable) {
+            log.info("[超时订单] 预订单状态无需超时处理（status={}），跳过 - preOrderId:{}",
+                    status, preOrderId);
             return null;
         }
 
@@ -157,301 +226,118 @@ public class OrderTimeoutConsumer implements RocketMQListener<Map<String, Object
     }
 
     /**
-     * 使用乐观锁取消订单(三重防护的第三道)
-     * <p>
-     * 通过CAS条件更新保证并发安全：只有当status仍为PENDING_PAYMENT时才能更新为CANCELLED
-     *
-     * @param preOrderId 预订单ID
-     * @return true=取消成功, false=已被其他线程处理(幂等拦截)
-     */
-    private boolean cancelOrderByOptimisticLock(String preOrderId) {
-        boolean claimed = preOrderService.update()
-                .set("status", PreOrderStatus.CANCELLED.getCode())
-                .eq("temp_id", preOrderId)
-                .eq("status", PreOrderStatus.PENDING_PAYMENT.getCode())
-                .update();
-
-        if (!claimed) {
-            log.warn("[超时订单] 幂等拦截：预订单状态已被其他线程更新，跳过 - preOrderId:{}", preOrderId);
-        }
-
-        return claimed;
-    }
-
-    /**
      * 解析购买数量(默认为1)
-     *
-     * @param preOrder 预订单实体
-     * @return 购买数量
      */
     private Integer resolveQuantity(PreOrder preOrder) {
         return preOrder.getQuantity() != null ? preOrder.getQuantity() : 1;
     }
 
     /**
-     * 回滚资源(库存+座位)
-     *
-     * @param ticketId 票种ID
-     * @param userId 用户ID
-     * @param preOrderId 预订单ID
-     * @param quantity 购买数量
-     * @param preOrder 预订单实体
+     * 秒杀票 Redis 库存幂等回滚。
+     * Lua 脚本内检查幂等Key：首次执行 INCRBY/SREM/DEL 并写入幂等Key，重复调用返回幂等命中，
+     * 重试或并发投递不会造成库存重复增加。
      */
-    private void rollbackResources(Long ticketId, Long userId, String preOrderId,
-                                   Integer quantity, PreOrder preOrder) {
-        rollbackStockByTicketType(ticketId, userId, preOrderId, quantity);
-        releaseSeats(preOrderId, preOrder);
-    }
-
-    /**
-     * 根据票种类型回滚库存(秒杀票用Redis Lua，普通票用MySQL)
-     *
-     * @param ticketId 票种ID
-     * @param userId 用户ID
-     * @param preOrderId 预订单ID
-     * @param quantity 购买数量
-     */
-    private void rollbackStockByTicketType(Long ticketId, Long userId, String preOrderId, Integer quantity) {
+    private void rollbackSeckillStockIdempotent(Long ticketId, Long userId, String preOrderId, Integer quantity) {
         if (ticketId == null) {
-            log.warn("[超时订单] 无票种信息，跳过库存回滚 - preOrderId:{}", preOrderId);
+            log.warn("[超时订单] 无票种信息，跳过秒杀库存回滚 - preOrderId:{}", preOrderId);
             return;
         }
 
         Ticket ticket = ticketService.getById(ticketId);
         if (ticket == null) {
-            log.warn("[超时订单] 票种不存在，跳过库存回滚 - ticketId:{}", ticketId);
+            log.warn("[超时订单] 票种不存在，跳过秒杀库存回滚 - ticketId:{}", ticketId);
             return;
         }
 
-        boolean isSeckill = ticket.getType() != null && ticket.getType() == 1;
+        boolean isSeckill = ticket.getType() != null && ticket.getType() == TICKET_TYPE_SECKILL;
+        if (!isSeckill) {
+            return;
+        }
 
-        if (isSeckill) {
-            rollbackSeckillStock(ticketId, userId, preOrderId, quantity);
+        String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
+        if (!Boolean.TRUE.equals(stringRedisTemplate.hasKey(stockKey))) {
+            log.warn("[超时订单] 秒杀库存Key不存在，跳过回滚 - ticketId:{}, preOrderId:{}", ticketId, preOrderId);
+            return;
+        }
+
+        List<String> keys = Arrays.asList(
+                stockKey,
+                RedisConstants.SECKILL_ORDER_KEY + ticketId,
+                RedisConstants.PENDING_SECKILL_ORDER + preOrderId,
+                SECKILL_ROLLBACK_IDEM_KEY + preOrderId
+        );
+        Long result = stringRedisTemplate.execute(
+                seckillRollbackIdempotentScript,
+                keys,
+                String.valueOf(userId != null ? userId : 0),
+                String.valueOf(quantity != null ? quantity : 1)
+        );
+
+        if (result == null) {
+            throw new IllegalStateException("秒杀库存回滚脚本返回空结果 - preOrderId:" + preOrderId);
+        }
+        if (result == 0L) {
+            log.info("[超时订单] 秒杀库存回滚成功 - ticketId:{}, userId:{}, quantity:{}, preOrderId:{}",
+                    ticketId, userId, quantity, preOrderId);
+        } else if (result == 1L) {
+            log.info("[超时订单] 秒杀库存已回滚过，幂等命中 - preOrderId:{}", preOrderId);
+        } else if (result == 2L) {
+            log.warn("[超时订单] 秒杀库存Key已不存在，跳过回滚 - ticketId:{}, preOrderId:{}", ticketId, preOrderId);
         } else {
-            rollbackNormalStock(ticketId, quantity);
+            throw new IllegalStateException("秒杀库存回滚返回异常值:" + result + " - preOrderId:" + preOrderId);
         }
     }
 
     /**
-     * 回滚普通票MySQL库存
-     *
-     * @param ticketId 票种ID
-     * @param quantity 购买数量
+     * 判断异常是否可重试。
+     * 参数非法（IllegalArgumentException）属于永久性错误，其余查询与补偿异常按可恢复处理触发重试。
      */
-    private void rollbackNormalStock(Long ticketId, Integer quantity) {
-        try {
-            boolean restored = ticketOrderService.restoreStockForExpiredOrder(ticketId, quantity);
-            if (restored) {
-                log.info("[超时订单] 普通票MySQL库存已恢复 - ticketId:{}, quantity:{}", ticketId, quantity);
-            } else {
-                log.error("[超时订单] 普通票MySQL库存恢复失败 - ticketId:{}, quantity:{}", ticketId, quantity);
+    private boolean isRetryable(Throwable error) {
+        Throwable cursor = error;
+        while (cursor != null) {
+            if (cursor instanceof IllegalArgumentException) {
+                return false;
             }
-        } catch (Exception e) {
-            log.error("[超时订单] 普通票库存回滚异常 - ticketId:{}, error:{}", ticketId, e.getMessage(), e);
+            cursor = cursor.getCause();
         }
+        return true;
     }
 
     /**
-     * 回滚秒杀票Redis库存(使用Lua脚本保证原子性)
-     * <p>
-     * Lua脚本执行逻辑：
-     * 1. 库存量+quantity（INCRBY）
-     * 2. 从已购用户集合移除当前用户（SREM）
-     * 3. 删除待支付标记（DEL）
-     *
-     * @param ticketId 票种ID
-     * @param userId 用户ID
-     * @param preOrderId 预订单ID
-     * @param quantity 购买数量
+     * 事务提交后的软清理：释放座位归属锁、删除待支付缓存、失效演出与票种缓存。
+     * 每一步独立捕获异常，清理失败由锁TTL与缓存TTL兜底。
      */
-    private void rollbackSeckillStock(Long ticketId, Long userId, String preOrderId, Integer quantity) {
-        try {
-            String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
-            Boolean hasStockKey = stringRedisTemplate.hasKey(stockKey);
+    private void cleanupAfterCommit(PreOrder preOrder, List<Long> releasedSeatIds) {
+        Long ticketId = preOrder.getTicketId();
+        Long userId = preOrder.getUserId();
+        String preOrderId = preOrder.getTempId();
 
-            if (Boolean.TRUE.equals(hasStockKey)) {
-                String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
-                String pendingSeckillOrderKey = RedisConstants.PENDING_SECKILL_ORDER + preOrderId;
-
-                List<String> keys = Arrays.asList(stockKey, orderKey, pendingSeckillOrderKey);
-                Long result = stringRedisTemplate.execute(
-                        seckillRollbackScript,
-                        keys,
-                        String.valueOf(userId != null ? userId : 0),
-                        String.valueOf(quantity != null ? quantity : 1)
-                );
-
-                if (result != null && result == 0) {
-                    log.info("[超时订单] 秒杀库存回滚成功 - ticketId:{}, userId:{}, quantity:{}, preOrderId:{}",
-                            ticketId, userId, quantity, preOrderId);
-                } else {
-                    log.warn("[超时订单] 秒杀库存回滚返回异常值 - ticketId:{}, result:{}", ticketId, result);
-                }
-            }
-        } catch (Exception e) {
-            log.error("[超时订单] 秒杀库存回滚异常 - ticketId:{}, error:{}", ticketId, e.getMessage(), e);
-        }
-    }
-
-    /**
-     * 加载并释放占用的座位(优化为批量操作提升性能)
-     *
-     * @param preOrderId 预订单ID
-     * @param preOrder 预订单实体
-     */
-    private void releaseSeats(String preOrderId, PreOrder preOrder) {
-        List<Long> seatIds = loadSeatIdsFromDatabase(preOrder);
-
-        if (seatIds == null || seatIds.isEmpty()) {
-            log.info("[超时订单] 无占座预订单，跳过座位释放 - preOrderId:{}", preOrderId);
-            return;
-        }
-
-        boolean success = batchReleaseSeats(seatIds, preOrderId);
-        log.info("[超时订单] 座位释放完成 - 数量:{}, 结果:{}, preOrderId:{}",
-                seatIds.size(), success ? "批量成功" : "降级逐个", preOrderId);
-    }
-
-    /**
-     * 从数据库加载该预订单占用的座位ID列表
-     *
-     * @param preOrder 预订单实体
-     * @return 座位ID列表(可能为空列表)
-     */
-    private List<Long> loadSeatIdsFromDatabase(PreOrder preOrder) {
-        if (preOrder == null || preOrder.getTempId() == null) {
-            return List.of();
-        }
-
-        try {
-            List<com.echo.entity.Seat> occupiedSeats = seatService.list(
-                    new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<com.echo.entity.Seat>()
-                            .eq("pre_order_id", preOrder.getTempId())
-                            .eq("status", 1)
-            );
-
-            if (occupiedSeats != null && !occupiedSeats.isEmpty()) {
-                List<Long> seatIds = occupiedSeats.stream()
-                        .map(com.echo.entity.Seat::getId)
-                        .sorted()
-                        .collect(java.util.stream.Collectors.toList());
-
-                preOrder.setSeatIds(seatIds);
-                return seatIds;
-            }
-        } catch (Exception e) {
-            log.error("[数据库查询] 加载座位列表异常 - tempId:{}, error:{}",
-                    preOrder.getTempId(), e.getMessage(), e);
-        }
-
-        return List.of();
-    }
-
-    /**
-     * 批量释放座位(使用IN子句一次更新多条记录，性能优化)
-     * <p>
-     * 性能对比：
-     * - 原方案：逐个更新，N个座位需要N次SQL
-     * - 新方案：批量更新，N个座位只需1次SQL
-     *
-     * @param seatIds 座位ID列表
-     * @param preOrderId 预订单ID
-     * @return true=批量释放成功, false=批量失败(已降级为逐个释放)
-     */
-    private boolean batchReleaseSeats(List<Long> seatIds, String preOrderId) {
-        try {
-            boolean success = seatService.update()
-                    .set("status", 0)
-                    .set("pre_order_id", null)
-                    .in("id", seatIds)
-                    .eq("pre_order_id", preOrderId)
-                    .update();
-
-            log.debug("[超时订单] 批量释放座位 - 数量:{}, 结果:{}", seatIds.size(), success ? "成功" : "失败");
-            return success;
-        } catch (Exception e) {
-            log.error("[超时订单] 批量释放座位异常，降级为逐个释放 - preOrderId:{}, error:{}", preOrderId, e.getMessage(), e);
-            fallbackReleaseSeatsOneByOne(seatIds, preOrderId);
-            return false;
-        }
-    }
-
-    /**
-     * 逐个释放座位(批量失败时的降级方案)
-     * <p>
-     * 容错机制：即使部分座位释放失败，也不影响整体流程
-     *
-     * @param seatIds 座位ID列表
-     * @param preOrderId 预订单ID
-     * @return 成功释放的数量
-     */
-    private int fallbackReleaseSeatsOneByOne(List<Long> seatIds, String preOrderId) {
-        int releasedCount = 0;
-        for (Long seatId : seatIds) {
+        for (Long seatId : releasedSeatIds) {
             try {
-                boolean updated = seatService.update()
-                        .set("status", 0)
-                        .set("pre_order_id", null)
-                        .eq("id", seatId)
-                        .eq("pre_order_id", preOrderId)
-                        .update();
-
-                if (updated) {
-                    releasedCount++;
-                    log.debug("[超时订单] 座位已释放(降级模式) - seatId:{}, preOrderId:{}", seatId, preOrderId);
-                } else {
-                    log.warn("[超时订单] 座位释放失败(降级模式) - seatId:{}, preOrderId:{}", seatId, preOrderId);
-                }
-            } catch (Exception ex) {
-                log.error("[超时订单] 座位释放异常(降级模式) - seatId:{}, error:{}", seatId, ex.getMessage());
+                seatService.releaseSeatLockIfOwned(ticketId, seatId, userId);
+            } catch (Exception e) {
+                log.warn("[超时订单] 释放座位锁失败 - seatId:{}, preOrderId:{}, error:{}",
+                        seatId, preOrderId, e.getMessage());
             }
         }
-        return releasedCount;
-    }
 
-    /**
-     * 取消后清理工作(删除预订单+清理Redis缓存)
-     *
-     * @param preOrderId 预订单ID
-     */
-    private void cleanupAfterCancellation(String preOrderId) {
-        deletePreOrder(preOrderId);
-        clearRedisCache(preOrderId);
-    }
-
-    /**
-     * 删除预订单记录
-     *
-     * @param preOrderId 预订单ID
-     */
-    private void deletePreOrder(String preOrderId) {
         try {
-            preOrderService.removeById(preOrderId);
+            stringRedisTemplate.delete(RedisConstants.PENDING_PRE_ORDER + preOrderId);
         } catch (Exception e) {
-            log.error("[超时订单] 删除预订单失败 - preOrderId:{}, error:{}", preOrderId, e.getMessage());
+            log.warn("[超时订单] 清理预订单缓存失败 - preOrderId:{}, error:{}", preOrderId, e.getMessage());
         }
-    }
 
-    /**
-     * 清理Redis缓存(非阻塞设计，失败不影响主流程)
-     *
-     * @param preOrderId 预订单ID
-     */
-    private void clearRedisCache(String preOrderId) {
         try {
-            String cacheKey = RedisConstants.PENDING_PRE_ORDER + preOrderId;
-            stringRedisTemplate.delete(cacheKey);
-        } catch (Exception cacheEx) {
-            log.warn("[超时订单] Redis缓存清理失败（不影响主流程） - error:{}", cacheEx.getMessage());
+            if (preOrder.getShowId() != null) {
+                showCacheInvalidator.invalidateAllNow(preOrder.getShowId());
+            }
+        } catch (Exception e) {
+            log.warn("[超时订单] 失效演出缓存失败 - showId:{}, error:{}", preOrder.getShowId(), e.getMessage());
         }
     }
 
     /**
      * 记录成功处理的监控指标
-     *
-     * @param startTime 开始时间戳
-     * @param preOrderId 预订单ID
-     * @param result 结果描述
      */
     private void recordSuccessMetrics(long startTime, String preOrderId, String result) {
         try {
@@ -463,10 +349,6 @@ public class OrderTimeoutConsumer implements RocketMQListener<Map<String, Object
 
     /**
      * 记录失败处理的监控指标
-     *
-     * @param preOrderId 预订单ID
-     * @param errorMessage 错误信息
-     * @param startTime 开始时间戳
      */
     private void recordFailMetrics(String preOrderId, String errorMessage, long startTime) {
         try {

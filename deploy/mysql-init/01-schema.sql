@@ -135,7 +135,7 @@ CREATE TABLE `tb_pre_order` (
   `quantity` int NOT NULL DEFAULT '1' COMMENT '购买数量',
   `pay_value` bigint DEFAULT NULL COMMENT '冻结销售单价(分)',
   `actual_value` bigint DEFAULT NULL COMMENT '冻结原价(分)',
-  `status` tinyint NOT NULL DEFAULT '0' COMMENT '状态：0=待支付, 4=已取消',
+  `status` tinyint NOT NULL DEFAULT '0' COMMENT '状态：0=待支付, 4=已取消, 5=取消处理中',
   `create_time` datetime NOT NULL COMMENT '创建时间',
   `expire_time` datetime NOT NULL COMMENT '过期时间（创建时间+30分钟）',
   PRIMARY KEY (`temp_id`),
