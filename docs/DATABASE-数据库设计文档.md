@@ -102,7 +102,7 @@ tb_admin 1---n operation_log
 
 索引与约束：
 - `PRIMARY KEY (`id`)`
-- `KEY `idx_admin_id` (`admin_id`)`
+- `KEY `idx_admin_created` (`admin_id`,`created_at`)`
 - `KEY `idx_operation_type` (`operation_type`)`
 - `KEY `idx_target_type` (`target_type`)`
 - `KEY `idx_result_status` (`result_status`)`
@@ -125,7 +125,6 @@ tb_admin 1---n operation_log
 
 索引与约束：
 - `PRIMARY KEY (`id`)`
-- `KEY `idx_user_id` (`user_id`)`
 - `KEY `idx_admin_user_id` (`user_id`)`
 - `KEY `idx_admin_role_level` (`role_level`)`
 - `KEY `idx_admin_status` (`status`)`
@@ -145,8 +144,6 @@ tb_admin 1---n operation_log
 
 索引与约束：
 - `PRIMARY KEY (`id`)`
-- `KEY `idx_user_id` (`user_id`)`
-- `KEY `idx_status` (`status`)`
 - `KEY `idx_coupon_user_id` (`user_id`)`
 - `KEY `idx_coupon_status` (`status`)`
 - `KEY `idx_coupon_expire_time` (`expire_time`)`
@@ -180,12 +177,8 @@ tb_admin 1---n operation_log
 
 索引与约束：
 - `PRIMARY KEY (`id`)`
-- `KEY `idx_user_id` (`user_id`)`
 - `KEY `idx_user_read` (`user_id`,`is_read`)`
-- `KEY `idx_notif_user_id` (`user_id`)`
-- `KEY `idx_notif_is_read` (`is_read`)`
-- `KEY `idx_notif_type` (`type`)`
-- `KEY `idx_notif_create_time` (`create_time`)`
+- `KEY `idx_notif_user_time` (`user_id`,`create_time`)`
 
 #### `tb_points_record`
 
@@ -201,11 +194,7 @@ tb_admin 1---n operation_log
 
 索引与约束：
 - `PRIMARY KEY (`id`)`
-- `KEY `idx_user_id` (`user_id`)`
-- `KEY `idx_create_time` (`create_time`)`
-- `KEY `idx_points_user_id` (`user_id`)`
-- `KEY `idx_points_type` (`type`)`
-- `KEY `idx_points_create_time` (`create_time`)`
+- `KEY `idx_points_user_time` (`user_id`,`create_time`)`
 
 #### `tb_pre_order`　预订单表
 
@@ -245,12 +234,15 @@ tb_admin 1---n operation_log
 索引与约束：
 - `PRIMARY KEY (`id`)`
 - `UNIQUE KEY `uk_seat_position` (`ticket_id`,`area`,`row_num`,`col_num`)`
-- `KEY `idx_ticket_id` (`ticket_id`)`
 - `KEY `idx_ticket_status` (`ticket_id`,`status`)`
-- `KEY `idx_seat_ticket_id` (`ticket_id`)`
-- `KEY `idx_seat_status` (`status`)`
+- `KEY `idx_seat_status_order` (`status`,`order_id`)`
 - `KEY `idx_seat_order_id` (`order_id`)`
 - `KEY `idx_pre_order_id` (`pre_order_id`)`
+
+索引设计说明：
+- 按 `ticket_id` 查询与排序由 `uk_seat_position` 的最左前缀承担，按 `ticket_id + status` 过滤由 `idx_ticket_status` 承担，`ticket_id` 单列索引已移除。
+- 座位清理任务按 `status = 1 AND order_id IS NULL` 扫描，`idx_seat_status_order` 与这两个条件逐列对齐，替代原低区分度的 `idx_seat_status(status)`。
+- 存量库升级脚本见 `deploy/migrations/20261227_tb_seat_index_optimize.sql`。
 
 #### `tb_seckill_ticket`　秒杀门票表，与门票是一对一关系
 
@@ -266,7 +258,6 @@ tb_admin 1---n operation_log
 
 索引与约束：
 - `PRIMARY KEY (`ticket_id`)`
-- `UNIQUE KEY `uk_seckill_ticket_id` (`ticket_id`)`
 - `KEY `idx_seckill_scheduled` (`scheduled_start_time`)`
 
 #### `tb_show`
@@ -298,10 +289,8 @@ tb_admin 1---n operation_log
 - `PRIMARY KEY (`id`)`
 - `KEY `foreign_key_type` (`type_id`)`
 - `KEY `idx_show_scheduled` (`scheduled_publish_time`,`status`)`
-- `KEY `idx_end_time` (`end_time`)`
 - `KEY `idx_show_end_time` (`end_time`)`
 - `KEY `idx_show_open_time` (`open_time`)`
-- `KEY `idx_show_status` (`status`)`
 - `KEY `idx_status_scheduled_publish_time` (`status`,`scheduled_publish_time`)`
 
 #### `tb_show_follow`　演出关注表
@@ -316,10 +305,7 @@ tb_admin 1---n operation_log
 索引与约束：
 - `PRIMARY KEY (`id`)`
 - `UNIQUE KEY `uk_user_show` (`user_id`,`show_id`)`
-- `UNIQUE KEY `uk_show_follow_user_show` (`user_id`,`show_id`)`
-- `KEY `idx_user_id` (`user_id`)`
 - `KEY `idx_show_id` (`show_id`)`
-- `KEY `idx_show_follow_show_id` (`show_id`)`
 
 #### `tb_show_review`
 
@@ -339,7 +325,6 @@ tb_admin 1---n operation_log
 
 索引与约束：
 - `PRIMARY KEY (`id`)`
-- `KEY `idx_review_show_id` (`show_id`)`
 - `KEY `idx_review_user_id` (`user_id`)`
 - `KEY `idx_review_create_time` (`create_time`)`
 - `KEY `idx_show_score` (`show_id`,`score`)`
@@ -417,7 +402,6 @@ tb_admin 1---n operation_log
 - `KEY `idx_ticket_scheduled` (`scheduled_publish_time`,`status`)`
 - `KEY `idx_ticket_locked` (`locked`,`status`)`
 - `KEY `idx_ticket_show_id` (`show_id`)`
-- `KEY `idx_ticket_status` (`status`)`
 - `KEY `idx_ticket_type` (`type`)`
 - `KEY `idx_status_scheduled_publish_time` (`status`,`scheduled_publish_time`)`
 
@@ -445,7 +429,6 @@ tb_admin 1---n operation_log
 索引与约束：
 - `PRIMARY KEY (`id`)`
 - `KEY `idx_order_user_id` (`user_id`)`
-- `KEY `idx_order_ticket_id` (`ticket_id`)`
 - `KEY `idx_order_status` (`status`)`
 - `KEY `idx_order_create_time` (`create_time`)`
 - `KEY `idx_verification_code` (`verification_code`)`
@@ -470,7 +453,6 @@ tb_admin 1---n operation_log
 索引与约束：
 - `PRIMARY KEY (`id`)`
 - `UNIQUE KEY `uniqe_key_phone` (`phone`)`
-- `KEY `idx_user_phone` (`phone`)`
 - `KEY `idx_user_status` (`status`)`
 
 #### `tb_user_info`
@@ -606,4 +588,6 @@ mysql -uroot -p --default-character-set=utf8mb4 echo < echo_2026-11-10.sql
 - 新增字段时同步更新本文件的表结构章节与 `deploy/mysql-init/01-schema.sql`。
 - 状态类字段的取值以 `com.echo.enums` 为准，字段注释与枚举保持一致。
 - 查询走 `tb_show.status`、`tb_ticket.status`、`tb_ticket_order.status` 的语句均已有对应索引，新增查询条件时先确认索引覆盖。
+- 新增索引前对照现有索引列序：同列序索引合并为一棵，最左前缀已覆盖的单列索引直接省略；带排序列的高频查询使用包含排序列的复合索引。
+- 存量库索引变更写入 `deploy/migrations` 并附核对用 EXPLAIN 与回滚语句。
 - 大表分页使用 `PageQuery` 的游标模式（`CursorPageResult`），`offset` 随页码线性增长时改用游标分页。

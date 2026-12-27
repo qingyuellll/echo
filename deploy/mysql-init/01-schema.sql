@@ -29,7 +29,7 @@ CREATE TABLE `operation_log` (
   `duration_ms` bigint DEFAULT NULL COMMENT '耗时（毫秒）',
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   PRIMARY KEY (`id`),
-  KEY `idx_admin_id` (`admin_id`),
+  KEY `idx_admin_created` (`admin_id`,`created_at`),
   KEY `idx_operation_type` (`operation_type`),
   KEY `idx_target_type` (`target_type`),
   KEY `idx_result_status` (`result_status`),
@@ -50,7 +50,6 @@ CREATE TABLE `tb_admin` (
   `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`),
-  KEY `idx_user_id` (`user_id`),
   KEY `idx_admin_user_id` (`user_id`),
   KEY `idx_admin_role_level` (`role_level`),
   KEY `idx_admin_status` (`status`)
@@ -68,8 +67,6 @@ CREATE TABLE `tb_coupon` (
   `expire_time` datetime NOT NULL COMMENT '过期时间',
   `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   PRIMARY KEY (`id`),
-  KEY `idx_user_id` (`user_id`),
-  KEY `idx_status` (`status`),
   KEY `idx_coupon_user_id` (`user_id`),
   KEY `idx_coupon_status` (`status`),
   KEY `idx_coupon_expire_time` (`expire_time`)
@@ -99,12 +96,8 @@ CREATE TABLE `tb_notification` (
   `related_id` bigint DEFAULT NULL COMMENT '关联id',
   `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   PRIMARY KEY (`id`),
-  KEY `idx_user_id` (`user_id`),
   KEY `idx_user_read` (`user_id`,`is_read`),
-  KEY `idx_notif_user_id` (`user_id`),
-  KEY `idx_notif_is_read` (`is_read`),
-  KEY `idx_notif_type` (`type`),
-  KEY `idx_notif_create_time` (`create_time`)
+  KEY `idx_notif_user_time` (`user_id`,`create_time`)
 ) ENGINE=InnoDB AUTO_INCREMENT=140 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='通知表';
 /*!40101 SET character_set_client = @saved_cs_client */;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
@@ -118,11 +111,7 @@ CREATE TABLE `tb_points_record` (
   `related_id` bigint DEFAULT NULL,
   `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  KEY `idx_user_id` (`user_id`),
-  KEY `idx_create_time` (`create_time`),
-  KEY `idx_points_user_id` (`user_id`),
-  KEY `idx_points_type` (`type`),
-  KEY `idx_points_create_time` (`create_time`)
+  KEY `idx_points_user_time` (`user_id`,`create_time`)
 ) ENGINE=InnoDB AUTO_INCREMENT=173 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
@@ -158,10 +147,8 @@ CREATE TABLE `tb_seat` (
   `pre_order_id` varchar(64) DEFAULT NULL COMMENT '预订单临时ID',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_seat_position` (`ticket_id`,`area`,`row_num`,`col_num`),
-  KEY `idx_ticket_id` (`ticket_id`),
   KEY `idx_ticket_status` (`ticket_id`,`status`),
-  KEY `idx_seat_ticket_id` (`ticket_id`),
-  KEY `idx_seat_status` (`status`),
+  KEY `idx_seat_status_order` (`status`,`order_id`),
   KEY `idx_seat_order_id` (`order_id`),
   KEY `idx_pre_order_id` (`pre_order_id`)
 ) ENGINE=InnoDB AUTO_INCREMENT=6098 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='座位表';
@@ -177,7 +164,6 @@ CREATE TABLE `tb_seckill_ticket` (
   `scheduled_start_time` datetime DEFAULT NULL COMMENT 'Scheduled start time',
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`ticket_id`) USING BTREE,
-  UNIQUE KEY `uk_seckill_ticket_id` (`ticket_id`),
   KEY `idx_seckill_scheduled` (`scheduled_start_time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci ROW_FORMAT=COMPACT COMMENT='秒杀门票表，与门票是一对一关系';
 /*!40101 SET character_set_client = @saved_cs_client */;
@@ -207,10 +193,8 @@ CREATE TABLE `tb_show` (
   PRIMARY KEY (`id`) USING BTREE,
   KEY `foreign_key_type` (`type_id`) USING BTREE,
   KEY `idx_show_scheduled` (`scheduled_publish_time`,`status`),
-  KEY `idx_end_time` (`end_time`),
   KEY `idx_show_end_time` (`end_time`),
   KEY `idx_show_open_time` (`open_time`),
-  KEY `idx_show_status` (`status`),
   KEY `idx_status_scheduled_publish_time` (`status`,`scheduled_publish_time`)
 ) ENGINE=InnoDB AUTO_INCREMENT=29 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci ROW_FORMAT=COMPACT;
 /*!40101 SET character_set_client = @saved_cs_client */;
@@ -223,10 +207,7 @@ CREATE TABLE `tb_show_follow` (
   `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '关注时间',
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_user_show` (`user_id`,`show_id`),
-  UNIQUE KEY `uk_show_follow_user_show` (`user_id`,`show_id`),
-  KEY `idx_user_id` (`user_id`),
-  KEY `idx_show_id` (`show_id`),
-  KEY `idx_show_follow_show_id` (`show_id`)
+  KEY `idx_show_id` (`show_id`)
 ) ENGINE=InnoDB AUTO_INCREMENT=60 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='演出关注表';
 /*!40101 SET character_set_client = @saved_cs_client */;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
@@ -244,7 +225,6 @@ CREATE TABLE `tb_show_review` (
   `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`) USING BTREE,
-  KEY `idx_review_show_id` (`show_id`),
   KEY `idx_review_user_id` (`user_id`),
   KEY `idx_review_create_time` (`create_time`),
   KEY `idx_show_score` (`show_id`,`score`)
@@ -314,7 +294,6 @@ CREATE TABLE `tb_ticket` (
   KEY `idx_ticket_scheduled` (`scheduled_publish_time`,`status`),
   KEY `idx_ticket_locked` (`locked`,`status`),
   KEY `idx_ticket_show_id` (`show_id`),
-  KEY `idx_ticket_status` (`status`),
   KEY `idx_ticket_type` (`type`),
   KEY `idx_status_scheduled_publish_time` (`status`,`scheduled_publish_time`)
 ) ENGINE=InnoDB AUTO_INCREMENT=100 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci ROW_FORMAT=COMPACT;
@@ -340,7 +319,6 @@ CREATE TABLE `tb_ticket_order` (
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`) USING BTREE,
   KEY `idx_order_user_id` (`user_id`),
-  KEY `idx_order_ticket_id` (`ticket_id`),
   KEY `idx_order_status` (`status`),
   KEY `idx_order_create_time` (`create_time`),
   KEY `idx_verification_code` (`verification_code`),
@@ -363,7 +341,6 @@ CREATE TABLE `tb_user` (
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE KEY `uniqe_key_phone` (`phone`) USING BTREE,
-  KEY `idx_user_phone` (`phone`),
   KEY `idx_user_status` (`status`)
 ) ENGINE=InnoDB AUTO_INCREMENT=1054 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci ROW_FORMAT=COMPACT;
 /*!40101 SET character_set_client = @saved_cs_client */;
