@@ -487,7 +487,7 @@ public class OrderStateMachineImpl implements OrderStateMachine {
     private OrderStatusChangeEvent buildCancelEvent(String orderId, Integer fromStatus, OrderStatusDTO toStatusInfo,
                                                       TransitionContext context) {
         return OrderStatusChangeEvent.cancelEvent(
-                orderId, context.getUserId(), context.getTicketId(),
+                orderId, context.getUserId(), context.getTicketId(), context.getShowId(),
                 fromStatus, toStatusInfo, OrderStatusChangeEvent.SOURCE_USER
         );
     }

@@ -42,7 +42,7 @@ public class SeckillDataInitializer implements CommandLineRunner {
             return;
         }
 
-        log.info("[秒杀数据初始化] 开始同步Redis秒杀数据（V3.0性能优化版）...");
+        log.info("[秒杀数据初始化] 开始同步Redis秒杀数据...");
         try {
             List<SeckillTicket> seckillTickets = seckillTicketService.list();
             if (seckillTickets.isEmpty()) {
@@ -54,7 +54,6 @@ public class SeckillDataInitializer implements CommandLineRunner {
                     .map(SeckillTicket::getTicketId)
                     .toList();
 
-            Map<Long, Long> paidOrderCountMap = getPaidOrderCountMap(ticketIds);
             Map<Long, List<TicketOrder>> validOrderMap = getValidOrderMap(ticketIds);
 
             int successCount = 0;
@@ -77,14 +76,14 @@ public class SeckillDataInitializer implements CommandLineRunner {
                         continue;
                     }
 
-                    Integer totalStockInMySQL = st.getStock();
-                    long paidOrderCount = paidOrderCountMap.getOrDefault(ticketId, 0L);
-                    int calculatedStock = Math.max(0, totalStockInMySQL - (int) paidOrderCount);
+                    // tb_seckill_ticket.stock 在支付时已扣减、退款时已回补，直接就是剩余库存，
+                    // 与 preloadSeckillStock / syncSeckillStockToRedis 的口径一致，无需再减已支付订单
+                    int remainingStock = st.getStock() != null ? st.getStock() : 0;
 
                     // SETNX原子写入：与预热守卫、Lua扣减并发时保持单一写入路径，
                     // 已扣减计数被迟到的启动初始化覆盖的风险由此消除
                     stringRedisTemplate.opsForValue().setIfAbsent(
-                            stockKey, String.valueOf(calculatedStock));
+                            stockKey, String.valueOf(Math.max(0, remainingStock)));
 
                     Boolean hasOrderSet = stringRedisTemplate.hasKey(orderKey);
                     if (!Boolean.TRUE.equals(hasOrderSet)) {
@@ -100,8 +99,8 @@ public class SeckillDataInitializer implements CommandLineRunner {
                     }
 
                     successCount++;
-                    log.info("[秒杀数据初始化] 库存已计算并同步 - ticketId:{}, MySQL总库存:{}, 已消费:{}, Redis实际库存:{}",
-                            ticketId, totalStockInMySQL, paidOrderCount, calculatedStock);
+                    log.info("[秒杀数据初始化] 库存已同步 - ticketId:{}, MySQL剩余库存:{}, Redis实际库存:{}",
+                            ticketId, remainingStock, Math.max(0, remainingStock));
 
                 } catch (Exception e) {
                     errorCount++;
@@ -115,21 +114,6 @@ public class SeckillDataInitializer implements CommandLineRunner {
         } catch (Exception e) {
             log.error("[秒杀数据初始化] 同步异常", e);
         }
-    }
-
-    private Map<Long, Long> getPaidOrderCountMap(List<Long> ticketIds) {
-        List<TicketOrder> paidOrders = ticketOrderService.list(
-                new LambdaQueryWrapper<TicketOrder>()
-                        .in(TicketOrder::getTicketId, ticketIds)
-                        .in(TicketOrder::getStatus, 2, 3)
-                        .select(TicketOrder::getTicketId)
-        );
-
-        return paidOrders.stream()
-                .collect(Collectors.groupingBy(
-                        TicketOrder::getTicketId,
-                        Collectors.counting()
-                ));
     }
 
     private Map<Long, List<TicketOrder>> getValidOrderMap(List<Long> ticketIds) {

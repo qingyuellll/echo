@@ -377,8 +377,12 @@ public class PermissionUtilsCoverageTest {
 
             constructor.setAccessible(true);
 
-            assertThrows(UnsupportedOperationException.class, () -> constructor.newInstance(),
-                "工具类不应允许实例化");
+            // 反射调用会把构造函数内部抛出的异常包装为 InvocationTargetException
+            java.lang.reflect.InvocationTargetException thrown =
+                assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> constructor.newInstance(), "工具类不应允许实例化");
+            assertInstanceOf(UnsupportedOperationException.class, thrown.getCause(),
+                "构造函数应以 UnsupportedOperationException 拒绝实例化");
 
             log.info("[PASS] 实例化防护验证完成");
         }

@@ -1,27 +1,51 @@
 package com.echo.unit.service.core.order;
 
+import com.baomidou.mybatisplus.extension.conditions.update.UpdateChainWrapper;
 import com.echo.dto.Result;
+import com.echo.dto.UserDTO;
 import com.echo.entity.PreOrder;
+import com.echo.entity.Seat;
+import com.echo.entity.SeckillTicket;
+import com.echo.entity.Show;
 import com.echo.entity.Ticket;
 import com.echo.entity.TicketOrder;
+import com.echo.entity.UserInfo;
+import com.echo.event.OrderStatusChangeEvent;
+import com.echo.service.IOperationLogService;
 import com.echo.service.IPreOrderService;
+import com.echo.service.ISeatService;
+import com.echo.service.ISeckillTicketService;
 import com.echo.service.IShowService;
 import com.echo.service.ITicketService;
 import com.echo.service.IUserInfoService;
+import com.echo.service.IUserService;
 import com.echo.service.impl.TicketOrderServiceImpl;
+import com.echo.service.strategy.SeatStrategy;
+import com.echo.service.strategy.SeatStrategyFactory;
+import com.echo.statemachine.OrderStateMachine;
+import com.echo.utils.RedisWorker;
+import com.echo.utils.TokenBucketLimiter;
+import com.echo.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.redis.core.SetOperations;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -40,33 +64,72 @@ class UnifiedPaymentFlowTest {
     private IPreOrderService preOrderService;
 
     @Mock
-    private com.echo.service.ISeatService seatService;
+    private ISeatService seatService;
 
     @Mock
-    private com.echo.utils.RedisWorker redisWorker;
+    private RedisWorker redisWorker;
 
     @Mock
-    private org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate;
+    private StringRedisTemplate stringRedisTemplate;
 
     @Mock
-    private com.echo.service.strategy.SeatStrategyFactory seatStrategyFactory;
+    private ValueOperations<String, String> valueOperations;
 
     @Mock
-    private com.echo.service.strategy.SeatStrategy seatStrategy;
+    private SetOperations<String, String> setOperations;
 
     @Mock
-    private com.echo.service.ISeckillTicketService seckillTicketService;
+    private SeatStrategyFactory seatStrategyFactory;
 
     @Mock
-    private com.echo.service.IShowService showService;
+    private SeatStrategy seatStrategy;
 
     @Mock
-    private com.echo.service.IUserInfoService userInfoService;
+    private ISeckillTicketService seckillTicketService;
 
     @Mock
-    private org.apache.rocketmq.spring.core.RocketMQTemplate rocketMQTemplate;
+    private IShowService showService;
 
+    @Mock
+    private IUserInfoService userInfoService;
+
+    @Mock
+    private IUserService userService;
+
+    @Mock
+    private IOperationLogService operationLogService;
+
+    @Mock
+    private RocketMQTemplate rocketMQTemplate;
+
+    @Mock
+    private ApplicationEventPublisher applicationEventPublisher;
+
+    @Mock
+    private OrderStateMachine orderStateMachine;
+
+    @Mock
+    private TokenBucketLimiter seckillLocalLimiter;
+
+    @Mock
+    private com.github.benmanes.caffeine.cache.Cache<Long, SeckillTicket> seckillTicketLocalCache;
+
+    @Mock
+    private com.github.benmanes.caffeine.cache.Cache<Long, UserInfo> userCreditLocalCache;
+
+    @Mock
+    private com.github.benmanes.caffeine.cache.Cache<Long, Ticket> ticketLocalCache;
+
+    @Mock
+    private com.github.benmanes.caffeine.cache.Cache<String, Show> entryShowLocalCache;
+
+    @Spy
+    @InjectMocks
     private TicketOrderServiceImpl ticketOrderService;
+
+    private UpdateChainWrapper<Seat> seatUpdateChain;
+    private UpdateChainWrapper<Ticket> ticketUpdateChain;
+    private UpdateChainWrapper<UserInfo> userInfoUpdateChain;
 
     private Ticket createTestTicket(boolean hasSeats) {
         Ticket ticket = new Ticket();
@@ -75,16 +138,102 @@ class UnifiedPaymentFlowTest {
         ticket.setShowId(3001L);
         ticket.setHasSeats(hasSeats);
         ticket.setPayValue(10000L); // 100元
+        ticket.setActualValue(10000L);
         ticket.setStock(100);
-        ticket.setStatus(1); // 设为正常状态，避免NPE
+        ticket.setStatus(1);
+        ticket.setType(0);
         return ticket;
     }
 
+    private PreOrder createTestPreOrder(String tempId) {
+        PreOrder preOrder = new PreOrder();
+        preOrder.setTempId(tempId);
+        preOrder.setUserId(1001L);
+        preOrder.setTicketId(2001L);
+        preOrder.setShowId(3001L);
+        preOrder.setQuantity(1);
+        preOrder.setPayValue(10000L);
+        preOrder.setActualValue(10000L);
+        preOrder.setStatus(0);
+        preOrder.setCreateTime(LocalDateTime.now());
+        preOrder.setExpireTime(LocalDateTime.now().plusMinutes(30));
+        return preOrder;
+    }
+
     @BeforeEach
+    @SuppressWarnings("unchecked")
     void setUp() {
+        UserHolder.saveUser(newUser(1001L));
+
+        seatUpdateChain = mock(UpdateChainWrapper.class, org.mockito.Answers.RETURNS_SELF);
+        ticketUpdateChain = mock(UpdateChainWrapper.class, org.mockito.Answers.RETURNS_SELF);
+        userInfoUpdateChain = mock(UpdateChainWrapper.class, org.mockito.Answers.RETURNS_SELF);
+
+        when(seatService.update()).thenReturn(seatUpdateChain);
+        when(seatUpdateChain.update()).thenReturn(true);
+        when(ticketService.update()).thenReturn(ticketUpdateChain);
+        when(ticketUpdateChain.update()).thenReturn(true);
+        when(userInfoService.update()).thenReturn(userInfoUpdateChain);
+        when(userInfoUpdateChain.update()).thenReturn(true);
+
         when(seatStrategyFactory.getStrategy(anyBoolean())).thenReturn(seatStrategy);
-        when(stringRedisTemplate.opsForValue()).thenReturn(
-                mock(org.springframework.data.redis.core.ValueOperations.class));
+        when(seatStrategy.validateSeats(anyLong(), anyList(), anyInt()))
+                .thenReturn(SeatStrategy.SeatValidationResult.ok());
+        when(seatStrategy.buildSubOrdersOnPayment(any(PreOrder.class), any(Ticket.class), anyInt(), anyLong()))
+                .thenReturn(List.of(createMockSubOrder(8001L), createMockSubOrder(8002L)));
+
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(stringRedisTemplate.opsForSet()).thenReturn(setOperations);
+        when(setOperations.isMember(anyString(), anyString())).thenReturn(false);
+        when(valueOperations.get(anyString())).thenReturn("100");
+
+        when(userInfoService.getById(anyLong())).thenReturn(createUserInfo(10000));
+        when(orderStateMachine.transition(anyString(), anyInt(), anyInt(), any()))
+                .thenReturn(OrderStateMachine.StateTransitionResult.success(
+                        OrderStatusChangeEvent.builder().eventId("EVT_TEST").build()));
+
+        when(seckillLocalLimiter.tryAcquire()).thenReturn(true);
+        when(seckillTicketLocalCache.get(anyLong(), any())).thenAnswer(invocation ->
+                applyMapper(invocation.getArgument(0), invocation.getArgument(1)));
+        when(ticketLocalCache.get(anyLong(), any())).thenAnswer(invocation ->
+                applyMapper(invocation.getArgument(0), invocation.getArgument(1)));
+        when(seckillTicketService.getById(anyLong())).thenReturn(createSeckillTicket());
+
+        doReturn(true).when(ticketOrderService).saveBatch(anyList());
+        when(preOrderService.remove(any(com.baomidou.mybatisplus.core.conditions.query.QueryWrapper.class)))
+                .thenReturn(true);
+    }
+
+    @AfterEach
+    void tearDown() {
+        UserHolder.removeUser();
+    }
+
+    @SuppressWarnings("unchecked")
+    private <K, V> V applyMapper(K key, Object mapper) {
+        return ((Function<K, V>) mapper).apply(key);
+    }
+
+    private UserDTO newUser(Long id) {
+        UserDTO user = new UserDTO();
+        user.setId(id);
+        return user;
+    }
+
+    private UserInfo createUserInfo(int credits) {
+        UserInfo userInfo = new UserInfo();
+        userInfo.setUserId(1001L);
+        userInfo.setCredits(credits);
+        userInfo.setCreditScore(100);
+        return userInfo;
+    }
+
+    private SeckillTicket createSeckillTicket() {
+        SeckillTicket seckillTicket = new SeckillTicket();
+        seckillTicket.setTicketId(2001L);
+        seckillTicket.setBeginTime(LocalDateTime.now().minusMinutes(1));
+        seckillTicket.setEndTime(LocalDateTime.now().plusHours(1));
+        return seckillTicket;
     }
 
     @Test
@@ -100,15 +249,8 @@ class UnifiedPaymentFlowTest {
 
         Ticket ticket = createTestTicket(true);
         when(ticketService.getById(ticketId)).thenReturn(ticket);
-
-        when(preOrderService.save(any(PreOrder.class))).thenAnswer(invocation -> {
-            PreOrder savedPreOrder = invocation.getArgument(0);
-            savedPreOrder.setTempId("TEMP_TEST_12345"); // 模拟生成的tempId
-            return true;
-        });
-
-        when(seatService.updateById(any(com.echo.entity.Seat.class))).thenReturn(true);
-        when(seatService.update(any())).thenReturn(true); // 简化Mock
+        when(ticketService.isTicketActiveForPurchase(ticketId)).thenReturn(true);
+        when(preOrderService.save(any(PreOrder.class))).thenReturn(true);
 
         Result<?> result = ticketOrderService.createSeatOrder(ticketId, seatIds, count);
 
@@ -120,8 +262,9 @@ class UnifiedPaymentFlowTest {
         assertEquals(0, data.get("status"), "状态必须是0（待支付）");
         assertEquals(count, data.get("quantity"), "数量必须匹配");
 
-        log.info("[PASS] ✅ 选座下单成功创建预订单 - tempId:{}", data.get("tempId"));
+        log.info("[PASS] 选座下单成功创建预订单 - tempId:{}", data.get("tempId"));
         verify(preOrderService, times(1)).save(any(PreOrder.class));
+        verify(seatUpdateChain, times(3)).update();
     }
 
     @Test
@@ -135,23 +278,18 @@ class UnifiedPaymentFlowTest {
 
         Ticket ticket = createTestTicket(true);
         when(ticketService.getById(ticketId)).thenReturn(ticket);
-
-        when(stringRedisTemplate.execute(
-                any(org.springframework.data.redis.core.script.RedisScript.class),
-                anyList(),
-                anyString(), anyString(), anyString()
-        )).thenReturn(0L); // 秒杀成功
-
-        when(preOrderService.save(any(PreOrder.class))).thenReturn(true);
+        when(stringRedisTemplate.hasKey(anyString())).thenReturn(true);
 
         Result<?> result = ticketOrderService.seckillTicket(ticketId, seatIds);
 
+        assertNotNull(result, "秒杀请求必须返回明确结果");
         if (result.getSuccess()) {
             Map<String, Object> data = (Map<String, Object>) result.getData();
-            assertNotNull(data.get("tempId"), "秒杀下单应该返回预订单ID");
-            log.info("[PASS] ✅ 秒杀下单（带座位）成功 - tempId:{}", data.get("tempId"));
+            assertNotNull(data.get("status"), "秒杀成功应返回排队状态");
+            log.info("[PASS] 秒杀下单（带座位）进入排队 - status:{}", data.get("status"));
         } else {
-            log.info("[INFO] 秒杀失败（可能由于Redis连接等依赖），但参数传递正确");
+            assertFalse(result.getMsg().isEmpty(), "失败时必须给出原因");
+            log.info("[INFO] 秒杀请求被拒绝：{}", result.getMsg());
         }
 
         verify(preOrderService, atMost(1)).save(any(PreOrder.class));
@@ -168,12 +306,8 @@ class UnifiedPaymentFlowTest {
 
         Ticket ticket = createTestTicket(false);
         when(ticketService.getById(ticketId)).thenReturn(ticket);
-
-        when(preOrderService.save(any(PreOrder.class))).thenAnswer(invocation -> {
-            PreOrder savedPreOrder = invocation.getArgument(0);
-            savedPreOrder.setTempId("TEMP_NORMAL_67890");
-            return true;
-        });
+        when(ticketService.isTicketActiveForPurchase(ticketId)).thenReturn(true);
+        when(preOrderService.save(any(PreOrder.class))).thenReturn(true);
 
         Result<?> result = ticketOrderService.createTicketOrder(ticketId, quantity);
 
@@ -184,7 +318,7 @@ class UnifiedPaymentFlowTest {
         assertNotNull(data.get("tempId"), "必须返回预订单ID");
         assertEquals(quantity, data.get("quantity"), "购买数量必须匹配");
 
-        log.info("[PASS] ✅ 普通下单成功创建预订单 - tempId:{}", data.get("tempId"));
+        log.info("[PASS] 普通下单成功创建预订单 - tempId:{}", data.get("tempId"));
         verify(preOrderService, times(1)).save(any(PreOrder.class));
     }
 
@@ -197,34 +331,42 @@ class UnifiedPaymentFlowTest {
         String tempId = "TEMP_PAY_TEST";
         Integer usePoints = 100;
 
-        PreOrder preOrder = new PreOrder();
-        preOrder.setTempId(tempId);
-        preOrder.setUserId(1001L);
-        preOrder.setTicketId(2001L);
-        preOrder.setShowId(3001L);
+        PreOrder preOrder = createTestPreOrder(tempId);
         preOrder.setQuantity(2);
-        preOrder.setStatus(0);
-        preOrder.setCreateTime(LocalDateTime.now());
-        preOrder.setExpireTime(LocalDateTime.now().plusMinutes(30));
-
         when(preOrderService.getById(tempId)).thenReturn(preOrder);
 
         Ticket ticket = createTestTicket(false);
         when(ticketService.getById(2001L)).thenReturn(ticket);
 
-        List<TicketOrder> mockSubOrders = Arrays.asList(
-                createMockSubOrder(8001L),
-                createMockSubOrder(8002L)
-        );
-        when(ticketOrderService.saveBatch(anyList())).thenReturn(true);
-        when(ticketService.update(any())).thenReturn(true);
-        when(stringRedisTemplate.opsForValue()).thenReturn(mock(org.springframework.data.redis.core.ValueOperations.class));
-
         Result<?> result = ticketOrderService.payOrder(tempId, usePoints);
 
-        log.info("[INFO] 支付流程执行完成 - success:{}", result.getSuccess());
+        assertTrue(result.getSuccess(), "支付流程应成功");
         verify(seatStrategy, atLeastOnce()).buildSubOrdersOnPayment(
                 any(PreOrder.class), any(Ticket.class), anyInt(), anyLong());
+        verify(preOrderService).remove(any(com.baomidou.mybatisplus.core.conditions.query.QueryWrapper.class));
+        log.info("[PASS] 支付流程完成并清理预订单");
+    }
+
+    @Test
+    @DisplayName("4b. payOrder - 抢占预订单失败（超时取消/重复支付抢先）应拒绝且不产生任何支付副作用")
+    @org.junit.jupiter.api.Order(8)
+    @SuppressWarnings("unchecked")
+    void payOrder_ClaimFailed_ShouldRejectWithoutSideEffects() {
+        String tempId = "TEMP_CLAIM_LOST";
+        PreOrder preOrder = createTestPreOrder(tempId);
+        when(preOrderService.getById(tempId)).thenReturn(preOrder);
+        when(ticketService.getById(2001L)).thenReturn(createTestTicket(false));
+        when(preOrderService.remove(any(com.baomidou.mybatisplus.core.conditions.query.QueryWrapper.class)))
+                .thenReturn(false);
+
+        Result<?> result = ticketOrderService.payOrder(tempId, 0);
+
+        assertFalse(result.getSuccess(), "抢占失败必须拒绝支付");
+        verify(seatStrategyFactory, never()).getStrategy(anyBoolean());
+        verify(seatStrategy, never()).buildSubOrdersOnPayment(
+                any(PreOrder.class), any(Ticket.class), anyInt(), anyLong());
+        verify(ticketOrderService, never()).saveBatch(anyList());
+        verify(userInfoService, never()).update();
     }
 
     @Test
@@ -241,7 +383,7 @@ class UnifiedPaymentFlowTest {
 
         assertFalse(result.getSuccess(), "支付不存在的预订单应该失败");
 
-        log.info("[PASS] ✅ 正确拒绝支付不存在的预订单");
+        log.info("[PASS] 正确拒绝支付不存在的预订单");
     }
 
     @Test
@@ -252,8 +394,7 @@ class UnifiedPaymentFlowTest {
 
         String cancelledTempId = "TEMP_CANCELLED";
 
-        PreOrder cancelledPreOrder = new PreOrder();
-        cancelledPreOrder.setTempId(cancelledTempId);
+        PreOrder cancelledPreOrder = createTestPreOrder(cancelledTempId);
         cancelledPreOrder.setStatus(4); // 已取消
 
         when(preOrderService.getById(cancelledTempId)).thenReturn(cancelledPreOrder);
@@ -262,7 +403,7 @@ class UnifiedPaymentFlowTest {
 
         assertFalse(result.getSuccess(), "支付已取消的预订单应该失败");
 
-        log.info("[PASS] ✅ 正确拒绝支付已取消的预订单");
+        log.info("[PASS] 正确拒绝支付已取消的预订单");
     }
 
     @Test
@@ -274,21 +415,9 @@ class UnifiedPaymentFlowTest {
 
         String tempId = "TEMP_FULL_FLOW";
 
-        // Step1: 创建预订单
-        PreOrder preOrder = new PreOrder();
-        preOrder.setTempId(tempId);
-        preOrder.setUserId(1001L);
-        preOrder.setTicketId(2001L);
-        preOrder.setShowId(3001L);
-        preOrder.setQuantity(1);
-        preOrder.setStatus(0);
-        preOrder.setCreateTime(LocalDateTime.now());
-        preOrder.setExpireTime(LocalDateTime.now().plusMinutes(30));
-
-        when(preOrderService.save(any(PreOrder.class))).thenReturn(true);
+        PreOrder preOrder = createTestPreOrder(tempId);
         when(preOrderService.getById(tempId)).thenReturn(preOrder);
 
-        // Step2: 支付时拆单
         Ticket ticket = createTestTicket(false);
         when(ticketService.getById(2001L)).thenReturn(ticket);
 
@@ -297,15 +426,12 @@ class UnifiedPaymentFlowTest {
                 any(PreOrder.class), any(Ticket.class), anyInt(), anyLong()
         )).thenReturn(List.of(subOrder));
 
-        when(ticketOrderService.saveBatch(anyList())).thenReturn(true);
-        when(ticketService.update(any())).thenReturn(true);
-        when(stringRedisTemplate.opsForValue()).thenReturn(mock(org.springframework.data.redis.core.ValueOperations.class));
-        doNothing().when(stringRedisTemplate).delete(anyString());
-
-        // Step3: 执行支付
         Result<?> payResult = ticketOrderService.payOrder(tempId, 50);
 
-        log.info("[INFO] 完整流程执行完成 - success:{}", payResult.getSuccess());
+        assertTrue(payResult.getSuccess(), "完整流程支付应成功");
+        verify(preOrderService).remove(any(com.baomidou.mybatisplus.core.conditions.query.QueryWrapper.class));
+        verify(userInfoUpdateChain).update();
+        log.info("[PASS] 完整流程执行成功，预订单已清理");
     }
 
     private TicketOrder createMockSubOrder(Long orderId) {

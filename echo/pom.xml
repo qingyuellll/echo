@@ -125,6 +125,31 @@
             <artifactId>rocketmq-client</artifactId>
             <version>5.3.4</version>
         </dependency>
+        <!--Canal 客户端：订阅 MySQL binlog，在事务提交产生 binlog 后兜底失效演出相关缓存-->
+        <dependency>
+            <groupId>com.alibaba.otter</groupId>
+            <artifactId>canal.client</artifactId>
+            <version>1.1.8</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>ch.qos.logback</groupId>
+                    <artifactId>logback-classic</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>ch.qos.logback</groupId>
+                    <artifactId>logback-core</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.slf4j</groupId>
+                    <artifactId>jcl-over-slf4j</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.alibaba.otter</groupId>
+            <artifactId>canal.protocol</artifactId>
+            <version>1.1.8</version>
+        </dependency>
         <!--Micrometer + Prometheus 监控指标-->
         <dependency>
             <groupId>io.micrometer</groupId>

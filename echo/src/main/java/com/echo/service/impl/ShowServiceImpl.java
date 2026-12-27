@@ -6,18 +6,17 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.echo.constants.AppMessages;
+import com.echo.component.ShowCacheInvalidator;
 import com.echo.dto.Result;
 import com.echo.dto.UserDTO;
 import com.echo.entity.Show;
 import com.echo.enums.ShowStatus;
 import com.echo.mapper.ShowMapper;
 import com.echo.mapper.TicketOrderMapper;
-import com.echo.message.CacheInvalidateMessage;
 import com.echo.service.IShowService;
 import com.echo.utils.*;
 import com.github.benmanes.caffeine.cache.Cache;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.data.geo.Point;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -48,7 +47,7 @@ public class ShowServiceImpl extends ServiceImpl<ShowMapper, Show> implements IS
     @Resource
     private Cache<String, Show> showLocalCache;
     @Resource
-    private RocketMQTemplate rocketMQTemplate;
+    private ShowCacheInvalidator showCacheInvalidator;
     @Resource
     private org.springframework.context.ApplicationContext applicationContext;
     @Lazy
@@ -57,14 +56,6 @@ public class ShowServiceImpl extends ServiceImpl<ShowMapper, Show> implements IS
     @Lazy
     @Resource
     private TicketOrderMapper ticketOrderMapper;
-
-    /**
-     * 延迟双删-④：二次删除的RocketMQ延时级别（RocketMQ固定18个级别，3=10秒）。
-     * 10秒窗口覆盖常规主从延迟（原500ms定值扛不住大事务/跨机房延迟）；
-     * 极端延迟场景由缓存TTL（演出30±10分钟）兜底，需要更强保证则引入Canal订阅binlog。
-     */
-    @org.springframework.beans.factory.annotation.Value("${echo.cache.double-delete-delay-level:3}")
-    private int doubleDeleteDelayLevel;
 
     /**
      * 查询演出详情（含三级缓存）
@@ -224,7 +215,7 @@ public class ShowServiceImpl extends ServiceImpl<ShowMapper, Show> implements IS
     @Transactional(rollbackFor = Exception.class)
     public Result<?> update(Show show) {
         Long id = show.getId();
-        log.info("[演出更新] 开始延迟双删+MQ广播流程，id:{}", id);
+        log.info("[演出更新] 开始更新流程，id:{}", id);
 
         if (id == null) {
             log.error("[更新失败] 演出ID不能为空");
@@ -249,31 +240,15 @@ public class ShowServiceImpl extends ServiceImpl<ShowMapper, Show> implements IS
         if (show.getAddress() != null) existingShow.setAddress(show.getAddress());
 
         try {
-            String redisKey = CACHE_SHOW_KEY + id;
-            stringRedisTemplate.delete(redisKey);
-            log.debug("[延迟双删-①] 第一次删除Redis缓存，key:{}", redisKey);
-
             boolean dbSuccess = updateById(existingShow);
             if (!dbSuccess) {
                 log.error("[更新失败] 数据库更新失败，id:{}", id);
                 return Result.fail(AppMessages.SHOW_UPDATE_FAIL);
             }
-            log.debug("[延迟双删-②] 数据库更新成功，id:{}", id);
+            log.debug("[更新成功] 数据库更新完成，id:{}", id);
 
-            CacheInvalidateMessage message = CacheInvalidateMessage.of(CACHE_SHOW_KEY, id);
-            rocketMQTemplate.syncSend(MqConstants.CACHE_INVALIDATE_TOPIC, message);
-            log.info("[延迟双删-③] RocketMQ消息已发送，通知所有节点删除本地与Redis缓存，showId:{}", id);
-
-            // [延迟双删-④] 二次删除改用RocketMQ延时消息（替代原Thread.sleep(500)硬编码）：
-            // - 10秒窗口远大于500ms，覆盖大事务/跨机房等较高的主从延迟场景
-            // - 消息持久化在broker，应用在窗口内重启不丢删除任务（原CompletableFuture方案会丢）
-            // - 消费失败自动重试，且不占用任何业务线程
-            rocketMQTemplate.syncSend(MqConstants.CACHE_INVALIDATE_TOPIC,
-                    org.springframework.messaging.support.MessageBuilder.withPayload(message).build(),
-                    3000, doubleDeleteDelayLevel);
-            log.info("[延迟双删-④] 延时删除消息已发送，delayLevel:{}（对应约10秒），showId:{}",
-                    doubleDeleteDelayLevel, id);
-
+            // 缓存失效挂到事务提交之后：提交后新值对所有连接可见，回源查询读到新值
+            showCacheInvalidator.invalidateAfterCommit(id);
             return Result.ok();
         } catch (Exception e) {
             log.error("[更新异常] 演出更新发生异常，id:{}, error:{}", id, e.getMessage(), e);
@@ -723,22 +698,9 @@ public class ShowServiceImpl extends ServiceImpl<ShowMapper, Show> implements IS
             log.info("[平均票价-懒加载] 已持久化到数据库 - showId:{}, avgPrice:{}分",
                     showId, avgPriceCalculated);
 
-            // 【修复】avgPrice 变更后清除 Redis 和 Caffeine 本地缓存
-            // 注意：这里直接调 updateById，绕过了上层 ShowServiceImpl.update() 的缓存失效逻辑，
-            // 需手动清除缓存以保证数据一致性
-            try {
-                String redisKey = CACHE_SHOW_KEY + showId;
-                stringRedisTemplate.delete(redisKey);
-                log.info("[平均票价-懒加载] 已清除 Redis 缓存 - showId:{}", showId);
-
-                // 通过 RocketMQ 广播通知所有节点清除本地 Caffeine 缓存
-                CacheInvalidateMessage message = CacheInvalidateMessage.of(CACHE_SHOW_KEY, showId);
-                rocketMQTemplate.syncSend(MqConstants.CACHE_INVALIDATE_TOPIC, message);
-                log.info("[平均票价-懒加载] RocketMQ 广播已发送，Caffeine 本地缓存将失效 - showId:{}", showId);
-            } catch (Exception cacheEx) {
-                log.warn("[平均票价-懒加载] 缓存清理失败（不影响DB更新）- showId:{}, error:{}",
-                        showId, cacheEx.getMessage());
-            }
+            // avgPrice 落库后走统一的提交后缓存失效链路
+            showCacheInvalidator.invalidateAfterCommit(showId);
+            log.info("[平均票价-懒加载] 已注册缓存失效，showId:{}", showId);
 
         } catch (Exception e) {
             log.error("[平均票价-懒加载] 失败 - showId:{}, error:{}", showId, e.getMessage(), e);

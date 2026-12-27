@@ -106,12 +106,15 @@ public class CacheInvalidateListener implements RocketMQListener<CacheInvalidate
     private void processInvalidation(CacheInvalidateMessage message, String localKey) {
         if (RedisConstants.CACHE_SHOW_KEY.equals(message.getKeyPrefix())) {
             showLocalCache.invalidate(localKey);
-            // 同步删除Redis缓存：延迟双删-④的延时消息依赖本监听器在延时窗口后清理
-            // "从库读到旧值回填"产生的Redis脏数据；立即消息(-③)触发同样的删除，幂等无害
+            // 同步删除Redis缓存：延时广播依赖本监听器在窗口结束后清理被旧值回填的Redis缓存
             stringRedisTemplate.delete(localKey);
             log.debug("[缓存失效] Caffeine与Redis缓存已删除，key: {}", localKey);
+        } else if (RedisConstants.CACHE_TICKET_KEY.equals(message.getKeyPrefix())) {
+            // 票种列表缓存存放在Redis，无本地Caffeine副本
+            stringRedisTemplate.delete(localKey);
+            log.debug("[缓存失效] 票种列表Redis缓存已删除，key: {}", localKey);
         } else {
-            log.debug("[缓存失效] 非演出缓存前缀({})，Caffeine 无需处理",
+            log.debug("[缓存失效] 未识别的缓存前缀({})，跳过处理",
                     message.getKeyPrefix());
         }
     }

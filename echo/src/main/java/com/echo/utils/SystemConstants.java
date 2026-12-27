@@ -1,7 +1,5 @@
 package com.echo.utils;
 
-import java.util.Set;
-
 /**
  * 系统级常量配置中心
  *
@@ -18,20 +16,6 @@ public class SystemConstants {
 
 
     // ==================== 文件存储相关 ====================
-
-    /** 图片上传根目录(本地文件系统) */
-    public static final String IMAGE_UPLOAD_DIR = "D:\\echo\\nginx-1.18.0\\nginx-1.18.0\\html\\ssn\\imgs";
-
-    /** 允许上传的图片MIME类型 */
-    public static final Set<String> ALLOWED_IMAGE_TYPES = Set.of(
-            "image/jpeg",    // .jpg, .jpeg
-            "image/png",     // .png
-            "image/gif",     // .gif
-            "image/webp"     // .webp (现代格式，体积更小)
-    );
-
-    /** 单次上传文件大小限制(5MB) */
-    public static final long MAX_UPLOAD_FILE_SIZE = 5L * 1024L * 1024L;
 
     /** 默认头像URL */
     public static final String DEFAULT_AVATAR_URL = "/ssn/imgs/default-avatar.png";

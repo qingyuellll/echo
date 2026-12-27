@@ -244,6 +244,7 @@ tb_admin 1---n operation_log
 
 索引与约束：
 - `PRIMARY KEY (`id`)`
+- `UNIQUE KEY `uk_seat_position` (`ticket_id`,`area`,`row_num`,`col_num`)`
 - `KEY `idx_ticket_id` (`ticket_id`)`
 - `KEY `idx_ticket_status` (`ticket_id`,`status`)`
 - `KEY `idx_seat_ticket_id` (`ticket_id`)`
@@ -584,6 +585,7 @@ tb_admin 1---n operation_log
 | `tb_seckill_ticket` 主键 `ticket_id` | 秒杀配置与票种一对一 |
 | `tb_user.phone` 唯一 | 手机号即账号 |
 | `tb_pre_order` 主键 `temp_id` | 预订单以 TEMP_ 前缀的字符串作主键 |
+| `tb_seat.uk_seat_position(ticket_id, area, row_num, col_num)` | 同一票种同一区域同一排同一座只保留一个座位 |
 
 秒杀链路的强一致由 Redis Lua 保证：库存扣减、已购集合写入、幂等键写入在同一个脚本内完成；MySQL 侧落单由 `SeckillOrderConsumer` 异步补偿，`PreOrderTimeoutScheduler` 定期核对并回滚孤儿预订单。
 

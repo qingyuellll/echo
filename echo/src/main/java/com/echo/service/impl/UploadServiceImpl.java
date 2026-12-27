@@ -5,8 +5,8 @@ import cn.hutool.core.util.StrUtil;
 import com.echo.constants.AppMessages;
 import com.echo.dto.Result;
 import com.echo.service.IUploadService;
-import com.echo.utils.SystemConstants;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -26,6 +26,13 @@ import java.util.UUID;
 @Slf4j
 @Service
 public class UploadServiceImpl implements IUploadService {
+
+    /**
+     * 图片根目录：写入路径与静态资源映射（MvConfig 的 /ssn/imgs/**）共用同一配置，
+     * 本地开发与容器部署统一由 echo.upload.image-root 指定
+     */
+    @Value("${echo.upload.image-root}")
+    private String imageRoot;
 
     /**
      * 允许的图片Content-Type白名单
@@ -120,7 +127,7 @@ public class UploadServiceImpl implements IUploadService {
             // ==================== 安全校验结束，开始保存文件 ====================
 
             String fileName = createNewFileName(originalFilename);
-            image.transferTo(new File(SystemConstants.IMAGE_UPLOAD_DIR, fileName));
+            image.transferTo(new File(imageRoot, fileName));
 
             log.info("[上传成功] 文件已保存，userId:未知, fileName:{}, 大小:{}bytes, 类型:{}",
                     fileName,
@@ -211,13 +218,13 @@ public class UploadServiceImpl implements IUploadService {
             String suffix = StrUtil.subAfter(originalFilename, ".", true);
             String name = UUID.randomUUID().toString().substring(0, 8); // 简短UUID
 
-            File avatarsDir = new File(SystemConstants.IMAGE_UPLOAD_DIR, "/avatars");
+            File avatarsDir = new File(imageRoot, "/avatars");
             if (!avatarsDir.exists() && !avatarsDir.mkdirs()) {
                 log.warn("[创建目录失败] 头像存储目录创建失败，path:{}", avatarsDir.getAbsolutePath());
             }
 
             String fileName = "/avatars/" + name + "." + suffix;
-            avatarFile.transferTo(new File(SystemConstants.IMAGE_UPLOAD_DIR, fileName));
+            avatarFile.transferTo(new File(imageRoot, fileName));
 
             log.info("[头像上传成功] userId:{}, fileName:{}, 大小:{}bytes, 类型:{}",
                     userId,
@@ -267,12 +274,12 @@ public class UploadServiceImpl implements IUploadService {
                 return Result.fail(AppMessages.UPLOAD_FILENAME_INVALID);
             }
 
-            File file = new File(SystemConstants.IMAGE_UPLOAD_DIR, filename);
+            File file = new File(imageRoot, filename);
 
             // 安全检查：确保文件在上传目录内（防止删除系统文件）
             try {
                 String canonicalPath = file.getCanonicalPath();
-                String baseCanonicalPath = new File(SystemConstants.IMAGE_UPLOAD_DIR).getCanonicalPath();
+                String baseCanonicalPath = new File(imageRoot).getCanonicalPath();
 
                 if (!canonicalPath.startsWith(baseCanonicalPath)) {
                     log.error("[删除失败] 尝试删除上传目录外的文件，filename:{}, canonicalPath:{}, basePath:{}",
@@ -359,7 +366,7 @@ public class UploadServiceImpl implements IUploadService {
         int d1 = hash & 0xF;
         int d2 = (hash >> 4) & 0xF;
 
-        File dir = new File(SystemConstants.IMAGE_UPLOAD_DIR, StrUtil.format("/blogs/{}/{}", d1, d2));
+        File dir = new File(imageRoot, StrUtil.format("/blogs/{}/{}", d1, d2));
         if (!dir.exists() && !dir.mkdirs()) {
             log.warn("[创建目录失败] 存储目录创建失败，path:{}", dir.getAbsolutePath());
         }

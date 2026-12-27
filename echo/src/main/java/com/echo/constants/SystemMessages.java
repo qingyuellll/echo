@@ -18,6 +18,7 @@ public final class SystemMessages {
     public static final String SEAT_LOCK_SUCCESS = "座位锁定成功";
     public static final String SEAT_UNLOCK_SUCCESS = "座位解锁成功";
     public static final String SEAT_AREA_CONFIG_EMPTY = "区域配置不能为空";
+    public static final String SEAT_AREA_POSITION_DUPLICATE = "座位区域配置存在重复座位（同一区域同一排同一座），请检查区域名称与排号设置";
     public static final String SEAT_NOT_FOUND = "座位不存在";
     public static final String SEAT_LOCKED = "座位已被锁定";
     public static final String SEAT_SOLD = "座位已售出";

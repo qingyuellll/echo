@@ -646,6 +646,7 @@ public class AdminTicketController {
         }
 
         int totalSeats = 0;
+        java.util.Set<String> positions = new java.util.HashSet<>();
 
         for (java.util.Map<String, Object> area : areas) {
             String areaName = (String) area.get("name");
@@ -653,6 +654,21 @@ public class AdminTicketController {
             int cols = ((Number) area.get("cols")).intValue();
 
             totalSeats += rows * cols;
+
+            for (int row = 1; row <= rows; row++) {
+                for (int col = 1; col <= cols; col++) {
+                    String position = areaName + "|" + row + "|" + col;
+                    if (!positions.add(position)) {
+                        return Result.fail(AppMessages.SEAT_AREA_POSITION_DUPLICATE);
+                    }
+                }
+            }
+        }
+
+        for (java.util.Map<String, Object> area : areas) {
+            String areaName = (String) area.get("name");
+            int rows = ((Number) area.get("rows")).intValue();
+            int cols = ((Number) area.get("cols")).intValue();
 
             for (int row = 1; row <= rows; row++) {
                 for (int col = 1; col <= cols; col++) {

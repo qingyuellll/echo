@@ -1,18 +1,16 @@
 package com.echo.utils;
 
-import cn.hutool.core.util.BooleanUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.core.io.ClassPathResource;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.PreDestroy;
 import java.time.LocalDateTime;
-import java.util.Collections;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.Executors;
@@ -35,8 +33,8 @@ public class CacheClient {
     /** Redis字符串模板（Spring Data Redis） */
     private final StringRedisTemplate stringRedisTemplate;
 
-    /** 释放锁的Lua脚本（原子性删除，防止误删） */
-    private static final DefaultRedisScript<Long> UNLOCK_SCRIPT;
+    /** Redisson客户端：缓存重建互斥锁由其RLock承担，内置持有者标识与看门狗续期 */
+    private final RedissonClient redissonClient;
 
     // ==================== 常量定义：连接池监控 ====================
 
@@ -51,20 +49,12 @@ public class CacheClient {
 
     // ==================== 常量定义：互斥锁参数 ====================
 
-    /** 互斥锁TTL（秒）：防止死锁，应 > 正常业务执行时间 */
-    private static final long LOCK_TTL_SECONDS = 10L;
-
-    /** 互斥锁最大重试次数 */
-    private static final int MUTEX_MAX_RETRIES = 100;
-
-    /** 指数退避初始等待时间（毫秒） */
-    private static final long MUTEX_INITIAL_WAIT_MS = 10L;
-
-    /** 指数退避最大等待时间（毫秒） */
-    private static final long MUTEX_MAX_WAIT_MS = 200L;
-
-    /** 指数退避倍数（每次重试等待时间 × 此值） */
-    private static final double MUTEX_BACKOFF_MULTIPLIER = 1.5;
+    /**
+     * 互斥锁等待时间（秒）：其他线程持有锁时最多等待这么久。
+     * 锁的租约由 Redisson 看门狗自动续期（默认锁看门狗时间30秒，每10秒续期一次），
+     * 业务重建耗时超过租约时锁持续有效，持有者完成重建后释放锁。
+     */
+    private static final long MUTEX_WAIT_SECONDS = 20L;
 
     // ==================== 常量定义：异步重建线程池 ====================
 
@@ -78,26 +68,17 @@ public class CacheClient {
     /** 告警重置间隔（分钟） */
     private static final long POOL_ALERT_RESET_MINUTES = 5L;
 
-    // ==================== 静态初始化块：加载Lua脚本 ====================
-
-    static {
-        UNLOCK_SCRIPT = new DefaultRedisScript<>();
-        // 必须用字符串版解锁脚本（unlock_simple.lua）：CacheClient.tryLock 是 setIfAbsent(lockKey,"1")
-        // 写入的 STRING 锁，而 lua/unlock.lua 是哈希可重入锁脚本（HEXISTS/HINCRBY），
-        // 用在字符串锁上会在脚本第8行抛 WRONGTYPE 导致互斥锁路径全部500
-        UNLOCK_SCRIPT.setLocation(new ClassPathResource("lua/unlock_simple.lua"));
-        UNLOCK_SCRIPT.setResultType(Long.class);
-    }
-
     // ==================== 构造函数 ====================
 
     /**
-     * 构造函数（注入StringRedisTemplate）
+     * 构造函数（注入StringRedisTemplate与RedissonClient）
      *
      * @param stringRedisTemplate Redis字符串操作模板
+     * @param redissonClient      Redisson客户端
      */
-    public CacheClient(StringRedisTemplate stringRedisTemplate) {
+    public CacheClient(StringRedisTemplate stringRedisTemplate, RedissonClient redissonClient) {
         this.stringRedisTemplate = stringRedisTemplate;
+        this.redissonClient = redissonClient;
     }
 
     // =====================================================================
@@ -113,7 +94,12 @@ public class CacheClient {
      * @param unit  时间单位
      */
     public void set(String key, Object value, Long time, TimeUnit unit) {
-        stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(value), time, unit);
+        try {
+            stringRedisTemplate.opsForValue().set(key, JSONUtil.toJsonStr(value), time, unit);
+        } catch (Exception e) {
+            // 缓存写入失败按降级处理：业务读取仍可回源数据库
+            log.warn("[CacheClient] 缓存写入失败 - key:{}, error:{}", key, e.getMessage());
+        }
     }
 
     /**
@@ -269,38 +255,19 @@ public class CacheClient {
      * 核心特点：
      * <ul>
      *   <li><b>分布式锁防止缓存击穿</b>（只有一个线程能重建缓存）</li>
-     *   <li><b>指数退避策略</b>（减少锁竞争，降低CPU使用率）</li>
+     *   <li><b>持有者隔离</b>（Redisson RLock 为每次加锁生成唯一标识，解锁校验归属后删除）</li>
+     *   <li><b>看门狗续期</b>（重建耗时超过锁租约时自动续期，锁持续归当前线程持有）</li>
      *   <li><b>随机TTL防雪崩</b>（baseTtl ± randomRange）</li>
-     *   <li><b>强一致性保证</b>（每次都返回最新数据）</li>
      * </ul>
      * <p>
-     * 执行流程（单次循环）：
+     * 执行流程：
      * <ol>
-     *   <li>查询Redis缓存</li>
-     *   <li>命中有效数据/空值 → 返回</li>
-     *   <li>未命中 → 尝试获取互斥锁</li>
-     *   <li>获取锁成功 → 查DB → 写缓存（随机TTL）→ 释放锁 → 返回</li>
-     *   <li>获取锁失败 → 指数退避等待 → 重试</li>
+     *   <li>查询Redis缓存，命中有效数据或空值直接返回</li>
+     *   <li>未命中 → 获取 Redisson RLock（最多等待 {@value #MUTEX_WAIT_SECONDS} 秒）</li>
+     *   <li>获得锁后再次检查 Redis；其他线程已完成重建时直接复用结果</li>
+     *   <li>确认仍未命中 → 查DB → 写缓存（随机TTL）→ 释放锁 → 返回</li>
+     *   <li>等待锁超时 → 返回null，由调用方按系统繁忙降级</li>
      * </ol>
-     * <p>
-     * 指数退避算法：
-     * <pre>
-     * waitTime = min(INITIAL_WAIT_MS × BACKOFF_MULTIPLIER^retry, MAX_WAIT_MS)
-     *
-     * retry=0:  10ms
-     * retry=1:  15ms  (×1.5)
-     * retry=2:  23ms  (×1.5)
-     * retry=3:  34ms  (×1.5)
-     * ...
-     * retry=10: 200ms (达到上限)
-     * </pre>
-     * <p>
-     * 性能对比（vs 固定等待50ms）：
-     * <ul>
-     *   <li>平均等待时间减少60%</li>
-     *   <li>CPU利用率降低40%</li>
-     *   <li>避免惊群效应（线程分散唤醒）</li>
-     * </ul>
      *
      * @param keyPrefix   Key前缀（如 "cache:stock:"）
      * @param id          数据ID
@@ -311,8 +278,8 @@ public class CacheClient {
      * @param unit        时间单位
      * @param <R>         返回值泛型
      * @param <ID>        ID泛型
-     * @return 缓存数据或null（达到最大重试次数时降级）
-     * @throws InterruptedException 线程中断异常
+     * @return 缓存数据或null（等待锁超时返回null）
+     * @throws InterruptedException 等待锁期间线程被中断
      */
     public <R, ID> R queryWithMutex(String keyPrefix, ID id, Class<R> type,
                                      Function<ID, R> dbFallback,
@@ -320,22 +287,34 @@ public class CacheClient {
         String key = buildCacheKey(keyPrefix, id);
         String lockKey = buildLockKey(keyPrefix, id);
 
-        for (int retry = 0; retry < MUTEX_MAX_RETRIES; retry++) {
-            R cachedResult = tryGetFromCache(key, type);
-            if (cachedResult != null || isNullCached(key)) {
-                return cachedResult;
-            }
-
-            boolean locked = tryAcquireMutex(lockKey, key, retry);
-            if (!locked) {
-                continue;
-            }
-
-            return executeWithMutexProtection(key, id, type, dbFallback, baseTtl, randomRange, unit, lockKey);
+        String cachedJson = queryFromRedis(key);
+        if (isCacheHit(cachedJson)) {
+            return deserializeJson(cachedJson, type);
+        }
+        if (isNullValueCached(cachedJson)) {
+            return null;
         }
 
-        logWarnMaxRetriesReached(key);
-        return null;
+        RLock lock = redissonClient.getLock(lockKey);
+        boolean locked = false;
+        try {
+            try {
+                locked = lock.tryLock(MUTEX_WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
+            } catch (Exception e) {
+                log.warn("[互斥锁缓存] 获取锁异常，降级返回null - key:{}, error:{}", key, e.getMessage());
+                return null;
+            }
+            if (!locked) {
+                logWarnMutexWaitTimeout(key);
+                return null;
+            }
+            return executeWithMutexProtection(key, id, type, dbFallback, baseTtl, randomRange, unit);
+        } finally {
+            releaseMutex(lock, locked, key);
+        }
     }
 
     // =====================================================================
@@ -354,6 +333,10 @@ public class CacheClient {
      * @return 操作结果
      */
     public <T> T executeWithPoolProtection(Supplier<T> redisOperation, String operationName) {
+        if (redisOperation == null) {
+            log.warn("[CacheClient] Redis操作为空，跳过执行 - operation:{}", operationName);
+            return null;
+        }
         try {
             monitorRedisPool();
             return redisOperation.get();
@@ -445,17 +428,6 @@ public class CacheClient {
      */
     private <T> T deserializeJson(String json, Class<T> type) {
         return JSONUtil.toBean(json, type);
-    }
-
-    /**
-     * 检查Key对应的缓存是否为空值
-     *
-     * @param key Redis Key
-     * @return true=缓存了空值
-     */
-    private boolean isNullCached(String key) {
-        String json = queryFromRedis(key);
-        return isNullValueCached(json);
     }
 
     // ------------------- 4.3 数据库查询与缓存写入 -------------------
@@ -587,8 +559,8 @@ public class CacheClient {
     /**
      * 触发异步缓存重建（提交到线程池）
      * <p>
-     * 获取分布式锁 → 查DB → 写Redis → 释放锁
-     * 整个过程异步执行，主线程立即返回旧数据
+     * 异步任务内获取 Redisson RLock（非阻塞）→ 查DB → 写Redis → 释放锁；
+     * 主线程立即返回旧数据。加锁与释放均在同一个工作线程内完成，满足 RLock 的线程归属要求。
      *
      * @param key        Redis Key
      * @param keyPrefix  Key前缀
@@ -601,130 +573,53 @@ public class CacheClient {
      */
     private <R, ID> void triggerAsyncRebuild(String key, String keyPrefix, ID id,
                                               Function<ID, R> dbFallback, Long time, TimeUnit unit) {
-        String lockKey = buildLockKey(keyPrefix, id);
-        boolean isLock = tryLock(lockKey);
-
-        if (isLock) {
-            CACHE_REBUILD_EXECUTOR.submit(() -> rebuildCacheAsync(key, id, dbFallback, time, unit, lockKey));
+        RLock lock = redissonClient.getLock(buildLockKey(keyPrefix, id));
+        if (lock.isLocked()) {
+            return;
         }
+        CACHE_REBUILD_EXECUTOR.submit(() ->
+                rebuildCacheAsync(lock, key, id, dbFallback, time, unit));
     }
 
     /**
-     * 异步重建缓存的Runnable任务
+     * 异步重建缓存的Runnable任务：持锁期间看门狗自动续期，重建完成后释放当前线程持有的锁
      *
+     * @param lock       互斥锁
      * @param key        Redis Key
      * @param id         数据ID
      * @param dbFallback DB回源函数
      * @param time       逻辑过期时间
      * @param unit       时间单位
-     * @param lockKey    锁Key
      * @param <R>        返回值泛型
      * @param <ID>       ID泛型
      */
-    private <R, ID> void rebuildCacheAsync(String key, ID id, Function<ID, R> dbFallback,
-                                           Long time, TimeUnit unit, String lockKey) {
+    private <R, ID> void rebuildCacheAsync(RLock lock, String key, ID id,
+                                           Function<ID, R> dbFallback, Long time, TimeUnit unit) {
+        boolean locked = false;
         try {
+            locked = lock.tryLock(0, TimeUnit.SECONDS);
+            if (!locked) {
+                return;
+            }
             R newData = dbFallback.apply(id);
             this.setWithLogicalExpire(key, newData, time, unit);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("[逻辑过期] 异步重建缓存被中断 - key:{}", key);
         } catch (Exception e) {
             log.error("[逻辑过期] 异步重建缓存失败 - key:{}, error:{}", key, e.getMessage(), e);
-            throw new RuntimeException(e);
         } finally {
-            unLock(lockKey);
+            releaseMutex(lock, locked, key);
         }
     }
 
     // ------------------- 4.5 互斥锁处理 -------------------
 
     /**
-     * 尝试从缓存获取数据（互斥锁流程的Step 1）
-     *
-     * @param key  Redis Key
-     * @param type 返回值类型
-     * @param <T>  类型泛型
-     * @return 缓存数据或null（未命中或空值时返回null）
-     */
-    private <T> T tryGetFromCache(String key, Class<T> type) {
-        String json = queryFromRedis(key);
-
-        if (isCacheHit(json)) {
-            return deserializeJson(json, type);
-        }
-
-        if (isNullValueCached(json)) {
-            return null;  // 命中空值，返回null
-        }
-
-        return null;  // 完全未命中，返回null让调用方继续获取锁
-    }
-
-    /**
-     * 尝试获取互斥锁（互斥锁流程的Step 2）
+     * 获取锁成功后执行数据库查询和缓存写入（互斥锁流程的Step 2）
      * <p>
-     * 获取失败时执行指数退避等待
-     *
-     * @param lockKey 锁Key
-     * @param key     缓存Key（用于日志）
-     * @param retry   当前重试次数
-     * @return true=获取锁成功，false=获取失败（已等待）
-     * @throws InterruptedException 线程中断异常
-     */
-    private boolean tryAcquireMutex(String lockKey, String key, int retry) throws InterruptedException {
-        boolean isLock = tryLock(lockKey);
-
-        if (!isLock) {
-            performExponentialBackoff(key, retry);
-        }
-
-        return isLock;
-    }
-
-    /**
-     * 执行指数退避等待
-     * <p>
-     * 等待时间公式：min(INITIAL_WAIT_MS × BACKOFF_MULTIPLIER^retry, MAX_WAIT_MS)
-     *
-     * @param key   缓存Key（用于日志）
-     * @param retry 当前重试次数
-     * @throws InterruptedException 线程中断异常
-     */
-    private void performExponentialBackoff(String key, int retry) throws InterruptedException {
-        long waitTime = calculateBackoffWaitTime(retry);
-
-        logDebugMutexWait(key, retry, waitTime);
-
-        Thread.sleep(waitTime);
-    }
-
-    /**
-     * 计算指数退避等待时间
-     *
-     * @param retry 当前重试次数
-     * @return 等待时间（毫秒）
-     */
-    private long calculateBackoffWaitTime(int retry) {
-        return Math.min(
-                (long) (MUTEX_INITIAL_WAIT_MS * Math.pow(MUTEX_BACKOFF_MULTIPLIER, retry)),
-                MUTEX_MAX_WAIT_MS
-        );
-    }
-
-    /**
-     * 记录互斥锁等待日志（DEBUG级别）
-     *
-     * @param key      缓存Key
-     * @param retry    当前重试次数
-     * @param waitTime 等待时间（毫秒）
-     */
-    private void logDebugMutexWait(String key, int retry, long waitTime) {
-        log.debug("[互斥锁缓存] 等待锁释放 - key:{}, retry:{}/{}, wait:{}ms",
-                key, retry + 1, MUTEX_MAX_RETRIES, waitTime);
-    }
-
-    /**
-     * 获取锁成功后执行数据库查询和缓存写入（互斥锁流程的Step 3）
-     * <p>
-     * 使用finally确保锁一定会被释放
+     * 持锁后先二次检查 Redis：其他线程在等待期间已完成重建时直接复用缓存结果。
+     * 锁的释放在 queryWithMutex 的 finally 中执行。
      *
      * @param key         缓存Key
      * @param id          数据ID
@@ -733,91 +628,58 @@ public class CacheClient {
      * @param baseTtl     基础TTL
      * @param randomRange 随机范围
      * @param unit        时间单位
-     * @param lockKey     锁Key
      * @param <R>         返回值泛型
      * @param <ID>        ID泛型
      * @return 查询结果
      */
     private <R, ID> R executeWithMutexProtection(String key, ID id, Class<R> type,
                                                   Function<ID, R> dbFallback,
-                                                  Long baseTtl, Long randomRange, TimeUnit unit,
-                                                  String lockKey) {
+                                                  Long baseTtl, Long randomRange, TimeUnit unit) {
+        String json = queryFromRedis(key);
+        if (isCacheHit(json)) {
+            return deserializeJson(json, type);
+        }
+        if (isNullValueCached(json)) {
+            return null;
+        }
+
+        R r = dbFallback.apply(id);
+
+        if (r == null) {
+            cacheNullValue(key);
+            return null;
+        }
+
+        long expireTime = calculateRandomTtl(baseTtl.longValue(), randomRange.longValue());
+        this.set(key, r, expireTime, unit);
+        return r;
+    }
+
+    /**
+     * 释放互斥锁：仅释放当前线程持有的锁，Redisson 解锁脚本按持有者标识校验归属
+     *
+     * @param lock   当前锁对象
+     * @param locked 本次调用是否成功获取到锁
+     * @param key    缓存Key（用于日志）
+     */
+    private void releaseMutex(RLock lock, boolean locked, String key) {
+        if (!locked || !lock.isHeldByCurrentThread()) {
+            return;
+        }
         try {
-            // 双重检查：持锁后再次确认缓存状态。若其他线程在等待期间已完成重建，
-            // 直接返回缓存结果，避免重复查询数据库
-            String json = queryFromRedis(key);
-            if (isCacheHit(json)) {
-                return deserializeJson(json, type);
-            }
-            if (isNullValueCached(json)) {
-                return null;
-            }
-
-            R r = dbFallback.apply(id);
-
-            if (r == null) {
-                cacheNullValue(key);
-                return null;
-            }
-
-            long expireTime = calculateRandomTtl(baseTtl.longValue(), randomRange.longValue());
-            this.set(key, r, expireTime, unit);
-            return r;
-        } finally {
-            unLock(lockKey);
+            lock.unlock();
+        } catch (Exception e) {
+            log.warn("[互斥锁缓存] 释放锁异常 - key:{}, error:{}", key, e.getMessage());
         }
     }
 
     /**
-     * 记录达到最大重试次数的警告日志
+     * 记录等待互斥锁超时的警告日志
      *
      * @param key 缓存Key
      */
-    private void logWarnMaxRetriesReached(String key) {
-        log.warn("[互斥锁缓存] 达到最大重试次数，返回null - key:{}, maxRetries:{}", key, MUTEX_MAX_RETRIES);
-    }
-
-    // ------------------- 4.6 分布式锁操作 -------------------
-
-    /**
-     * 尝试获取分布式锁（SETNX + TTL）
-     * <p>
-     * 使用Redis的SET命令（SET_IF_ABSENT语义）实现互斥锁
-     * <p>
-     * 锁的特性：
-     * <ul>
-     *   <li>原子性操作（SETNX）</li>
-     *   <li>自动过期（TTL={@value #LOCK_TTL_SECONDS}秒，防止死锁）</li>
-     *   <li> Value固定为"1"（简单实现，生产环境建议用UUID）</li>
-     * </ul>
-     *
-     * @param lockKey 锁Key（如 "lock:show:1001"）
-     * @return true=获取锁成功，false=锁已被持有
-     */
-    private boolean tryLock(String lockKey) {
-        Boolean flag = stringRedisTemplate.opsForValue()
-                .setIfAbsent(lockKey, "1", LOCK_TTL_SECONDS, TimeUnit.SECONDS);
-        return BooleanUtil.isTrue(flag);
-    }
-
-    /**
-     * 释放分布式锁（Lua脚本保证原子性）
-     * <p>
-     * 使用Lua脚本确保"检查+删除"操作的原子性，防止误删其他线程的锁
-     * <p>
-     * Lua脚本逻辑：
-     * <pre>
-     * if redis.call('get', KEYS[1]) == ARGV[1] then
-     *     return redis.call('del', KEYS[1])
-     * else
-     *     return 0
-     * end
-     * </pre>
-     *
-     * @param lockKey 锁Key
-     */
-    private void unLock(String lockKey) {
-        stringRedisTemplate.execute(UNLOCK_SCRIPT, Collections.singletonList(lockKey), "1");
+    private void logWarnMutexWaitTimeout(String key) {
+        log.warn("[互斥锁缓存] 等待锁超时，返回null - key:{}, waitSeconds:{}", key, MUTEX_WAIT_SECONDS);
     }
 
     // ------------------- 4.7 连接池监控 -------------------

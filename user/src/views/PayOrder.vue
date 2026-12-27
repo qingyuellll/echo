@@ -168,9 +168,10 @@ async function loadUserPoints() {
 }
 
 function getMaxPointsCanUse() {
+  // payValue 单位为分：1积分=10分，最多抵扣订单金额50%，上限与后端 @Max(10000) 一致
   if (!orderInfo.value?.payValue) return 0
-  const maxByOrder = Math.floor(orderInfo.value.payValue * 10)
-  return Math.min(userPoints.value, maxByOrder)
+  const maxByOrder = Math.floor(orderInfo.value.payValue / 20)
+  return Math.min(userPoints.value, maxByOrder, 10000)
 }
 
 function updateUsePoints(value) {
@@ -587,7 +588,7 @@ onUnmounted(() => {
         <!-- 积分抵扣 -->
         <div v-if="(countdown > 0 || (orderInfo && orderInfo.status === 0)) && userPoints > 0" class="points-section">
           <h3 class="points-title">积分抵扣</h3>
-          <p class="points-info">当前积分：{{ userPoints }}（10积分=1元，最多抵扣 {{ formatPrice(Math.min(orderInfo?.payValue || 0, userPoints / 10)) }}）</p>
+          <p class="points-info">当前积分：{{ userPoints }}（10积分=1元，最多抵扣 {{ formatPrice(Math.min((orderInfo?.payValue || 0) / 2, userPoints * 10)) }}）</p>
           <div class="points-controls">
             <button
               class="points-btn"
@@ -608,7 +609,7 @@ onUnmounted(() => {
               :disabled="usePoints >= getMaxPointsCanUse()"
               @click="updateUsePoints(usePoints + 10)"
             >+</button>
-            <span class="points-deduction">−{{ formatPrice(usePoints / 10) }}</span>
+            <span class="points-deduction">−{{ formatPrice(usePoints * 10) }}</span>
           </div>
         </div>
 
@@ -645,7 +646,7 @@ onUnmounted(() => {
             :disabled="!selectedPayMethod || paying"
             @click="confirmPay"
           >
-            {{ paying ? '支付处理中...' : `确认支付 ${orderInfo ? formatPrice((orderInfo.payValue || 0) - usePoints / 10) : ''}` }}
+            {{ paying ? '支付处理中...' : `确认支付 ${orderInfo ? formatPrice((orderInfo.payValue || 0) - usePoints * 10) : ''}` }}
           </button>
 
           <button class="pay-cancel-btn" @click="cancelPay">

@@ -3,8 +3,11 @@ package com.echo.task;
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.TypeReference;
 import com.echo.monitor.OrderMetricsService;
+import com.echo.utils.DistributedLockUtils;
 import com.echo.utils.RedisConstants;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -46,9 +49,6 @@ public class RedisCompensateTaskScheduler {
     /** 定时任务执行间隔(毫秒) */
     private static final long SCHEDULE_INTERVAL_MS = 30000;
 
-    /** 分布式锁超时时间(秒) */
-    private static final long LOCK_TIMEOUT_SECONDS = 25;
-
     /** 任务处理中标记TTL(分钟) */
     private static final long PROCESSING_MARK_TTL_MINUTES = 5;
 
@@ -82,6 +82,10 @@ public class RedisCompensateTaskScheduler {
     /** Redis模板(任务CRUD/Lua执行/SCAN/Pub/Sub) */
     @Resource
     private StringRedisTemplate stringRedisTemplate;
+
+    /** Redisson客户端(调度器互斥锁) */
+    @Resource
+    private RedissonClient redissonClient;
 
     /** 秒杀退款Lua脚本(原子操作：INCRBY+SREM) */
     @Resource
@@ -118,9 +122,11 @@ public class RedisCompensateTaskScheduler {
     public void processPendingCompensateTasks() {
         long startTime = System.currentTimeMillis();
         TaskStatistics stats = new TaskStatistics();
+        RLock lock = DistributedLockUtils.tryLock(redissonClient, SCHEDULER_LOCK_KEY);
 
         try {
-            if (!acquireSchedulerLock()) {
+            if (lock == null) {
+                log.debug("[补偿任务] 未获取到分布式锁，跳过");
                 return;
             }
 
@@ -136,46 +142,8 @@ public class RedisCompensateTaskScheduler {
         } catch (Exception e) {
             log.error("[补偿任务] 执行异常:{}", e.getMessage(), e);
         } finally {
-            releaseSchedulerLock();
+            DistributedLockUtils.unlock(lock);
             updateAndLogStatistics(stats, startTime);
-        }
-    }
-
-    /**
-     * 获取调度器分布式锁
-     *
-     * @return true=获取成功, false=获取失败
-     */
-    private boolean acquireSchedulerLock() {
-        try {
-            Boolean lockAcquired = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(SCHEDULER_LOCK_KEY,
-                            String.valueOf(System.currentTimeMillis()),
-                            LOCK_TIMEOUT_SECONDS,
-                            TimeUnit.SECONDS);
-
-            if (Boolean.TRUE.equals(lockAcquired)) {
-                log.debug("[补偿任务] 已获取分布式锁");
-                return true;
-            }
-
-            log.debug("[补偿任务] 未获取到分布式锁，跳过");
-            return false;
-        } catch (Exception e) {
-            log.warn("[补偿任务] 获取锁异常，继续执行 - error:{}", e.getMessage());
-            return true;  // 锁异常时不阻塞主流程
-        }
-    }
-
-    /**
-     * 释放调度器分布式锁
-     */
-    private void releaseSchedulerLock() {
-        try {
-            stringRedisTemplate.delete(SCHEDULER_LOCK_KEY);
-            log.debug("[补偿任务] 已释放分布式锁");
-        } catch (Exception e) {
-            log.warn("[补偿任务] 释放锁异常 - error:{}", e.getMessage());
         }
     }
 

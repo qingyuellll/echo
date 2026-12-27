@@ -1,17 +1,21 @@
 package com.echo.unit.service.core.order;
 
+import com.baomidou.mybatisplus.extension.conditions.update.UpdateChainWrapper;
 import com.echo.entity.PreOrder;
+import com.echo.entity.Seat;
 import com.echo.entity.Ticket;
 import com.echo.entity.TicketOrder;
-import com.echo.service.strategy.SeatStrategy;
+import com.echo.service.ISeatService;
 import com.echo.service.strategy.impl.WithSeatStrategy;
 import com.echo.service.strategy.impl.WithoutSeatStrategy;
+import com.echo.utils.RedisWorker;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -27,19 +31,33 @@ import static org.mockito.Mockito.*;
 class PreOrderStrategyTest {
 
     @Mock
-    private com.echo.service.ISeatService seatService;
+    private ISeatService seatService;
 
     @Mock
-    private com.echo.utils.RedisWorker redisWorker;
+    private RedisWorker redisWorker;
 
     @Mock
-    private org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate;
+    private StringRedisTemplate stringRedisTemplate;
 
     @InjectMocks
     private WithSeatStrategy withSeatStrategy;
 
     @InjectMocks
     private WithoutSeatStrategy withoutSeatStrategy;
+
+    /** 座位更新链式调用的末端对象：set/eq 返回自身，update 返回数据库影响行数 */
+    private UpdateChainWrapper<Seat> seatUpdateChain;
+
+    @BeforeEach
+    @SuppressWarnings("unchecked")
+    void setUp() {
+        seatUpdateChain = mock(UpdateChainWrapper.class, org.mockito.Answers.RETURNS_SELF);
+    }
+
+    private void stubSeatUpdate(boolean updated) {
+        when(seatService.update()).thenReturn(seatUpdateChain);
+        when(seatUpdateChain.update()).thenReturn(updated);
+    }
 
     private PreOrder createTestPreOrder(boolean withSeats) {
         PreOrder preOrder = new PreOrder();
@@ -48,6 +66,8 @@ class PreOrderStrategyTest {
         preOrder.setTicketId(2001L);
         preOrder.setShowId(3001L);
         preOrder.setStatus(0);
+        preOrder.setPayValue(10000L);
+        preOrder.setActualValue(10000L);
         preOrder.setCreateTime(LocalDateTime.now());
         preOrder.setExpireTime(LocalDateTime.now().plusMinutes(30));
 
@@ -85,17 +105,7 @@ class PreOrderStrategyTest {
         Ticket ticket = createTestTicket(true);
 
         when(redisWorker.nextId("order")).thenReturn(5001L, 5002L, 5003L);
-
-        when(seatService.getById(anyLong())).thenAnswer(invocation -> {
-            Long seatId = invocation.getArgument(0);
-            com.echo.entity.Seat seat = new com.echo.entity.Seat();
-            seat.setId(seatId);
-            seat.setStatus(1); // 预占状态
-            seat.setPreOrderId(preOrder.getTempId());
-            return seat;
-        });
-
-        when(seatService.updateById(any())).thenReturn(true);
+        stubSeatUpdate(true);
 
         List<TicketOrder> subOrders = withSeatStrategy.buildSubOrdersOnPayment(
                 preOrder, ticket, 100, 50L);
@@ -103,7 +113,7 @@ class PreOrderStrategyTest {
         assertNotNull(subOrders);
         assertEquals(3, subOrders.size(), "应该生成3个子订单（对应3个座位）");
 
-        log.info("[PASS] ✅ 成功生成{}个子订单", subOrders.size());
+        log.info("[PASS] 成功生成{}个子订单", subOrders.size());
 
         for (int i = 0; i < subOrders.size(); i++) {
             TicketOrder subOrder = subOrders.get(i);
@@ -127,10 +137,11 @@ class PreOrderStrategyTest {
                     "子订单序号格式错误");
         }
 
-        log.info("[PASS] ✅ 所有子订单字段验证通过");
+        log.info("[PASS] 所有子订单字段验证通过");
         verify(redisWorker, times(3)).nextId("order");
-        verify(seatService, times(3)).getById(anyLong());
-        verify(seatService, times(3)).updateById(any());
+        verify(seatService, times(3)).update();
+        verify(seatUpdateChain, times(3)).update();
+        verify(stringRedisTemplate, times(3)).delete(anyString());
     }
 
     @Test
@@ -143,14 +154,7 @@ class PreOrderStrategyTest {
         Ticket ticket = createTestTicket(true);
 
         when(redisWorker.nextId("order")).thenReturn(6001L, 6002L, 6003L);
-        when(seatService.getById(anyLong())).thenAnswer(invocation -> {
-            com.echo.entity.Seat seat = new com.echo.entity.Seat();
-            seat.setId(invocation.getArgument(0));
-            seat.setStatus(1); // 预占状态
-            seat.setPreOrderId(preOrder.getTempId());
-            return seat;
-        });
-        when(seatService.updateById(any())).thenReturn(true);
+        stubSeatUpdate(true);
 
         int pointsToUse = 200; // 使用200积分，抵扣20元
         long discountAmount = 20L;
@@ -170,7 +174,7 @@ class PreOrderStrategyTest {
                     "第" + (i + 1) + "张票不应该有折扣");
         }
 
-        log.info("[PASS] ✅ 积分抵扣逻辑正确 - 仅第一张票扣{}积分", pointsToUse);
+        log.info("[PASS] 积分抵扣逻辑正确 - 仅第一张票扣{}积分", pointsToUse);
     }
 
     @Test
@@ -186,12 +190,12 @@ class PreOrderStrategyTest {
         when(redisWorker.nextId("order")).thenReturn(7001L, 7002L);
 
         List<TicketOrder> subOrders = withoutSeatStrategy.buildSubOrdersOnPayment(
-                preOrder, ticket, 50, 25L);
+                preOrder, ticket, 50, 500L);
 
         assertNotNull(subOrders);
         assertEquals(2, subOrders.size(), "应该生成2个子订单（购买数量=2）");
 
-        log.info("[PASS] ✅ 成功生成{}个子订单", subOrders.size());
+        log.info("[PASS] 成功生成{}个子订单", subOrders.size());
 
         for (int i = 0; i < subOrders.size(); i++) {
             TicketOrder subOrder = subOrders.get(i);
@@ -214,7 +218,7 @@ class PreOrderStrategyTest {
                     "子订单序号格式错误");
         }
 
-        log.info("[PASS] ✅ 所有无座票子订单字段验证通过");
+        log.info("[PASS] 所有无座票子订单字段验证通过");
         verify(redisWorker, times(2)).nextId("order");
     }
 
@@ -231,10 +235,11 @@ class PreOrderStrategyTest {
 
         withoutSeatStrategy.buildSubOrdersOnPayment(preOrder, ticket, 0, 0L);
 
+        verify(seatService, never()).update();
         verify(seatService, never()).getById(anyLong());
         verify(seatService, never()).updateById(any());
 
-        log.info("[PASS] ✅ 无座票策略未调用任何锁座方法（符合预期）");
+        log.info("[PASS] 无座票策略未调用任何锁座方法（符合预期）");
     }
 
     @Test
@@ -247,20 +252,17 @@ class PreOrderStrategyTest {
         Ticket ticket = createTestTicket(true);
 
         when(redisWorker.nextId("order")).thenReturn(9001L, 9002L, 9003L);
-        when(seatService.getById(anyLong())).thenAnswer(invocation -> {
-            com.echo.entity.Seat seat = new com.echo.entity.Seat();
-            seat.setId(invocation.getArgument(0));
-            seat.setStatus(1); // 预占状态
-            seat.setPreOrderId(preOrder.getTempId());
-            return seat;
-        });
-        when(seatService.updateById(any())).thenReturn(false); // 锁定失败
+        stubSeatUpdate(false);
+        Seat soldSeat = new Seat();
+        soldSeat.setId(4001L);
+        soldSeat.setStatus(2);
+        when(seatService.getById(anyLong())).thenReturn(soldSeat);
 
         assertThrows(RuntimeException.class, () -> {
             withSeatStrategy.buildSubOrdersOnPayment(preOrder, ticket, 0, 0L);
         }, "座位锁定失败应该抛出RuntimeException");
 
-        log.info("[PASS] ✅ 座位锁定失败正确抛出异常");
+        log.info("[PASS] 座位锁定失败正确抛出异常");
     }
 
     @Test
@@ -276,14 +278,7 @@ class PreOrderStrategyTest {
 
         when(redisWorker.nextId("order"))
                 .thenReturn(10001L, 10002L, 10003L, 11001L, 11002L);
-        when(seatService.getById(anyLong())).thenAnswer(invocation -> {
-            com.echo.entity.Seat seat = new com.echo.entity.Seat();
-            seat.setId(invocation.getArgument(0));
-            seat.setStatus(1); // 预占状态
-            seat.setPreOrderId(preOrderWithSeats.getTempId());
-            return seat;
-        });
-        when(seatService.updateById(any())).thenReturn(true);
+        stubSeatUpdate(true);
 
         List<TicketOrder> seatOrders = withSeatStrategy.buildSubOrdersOnPayment(
                 preOrderWithSeats, ticketWithSeats, 0, 0L);
@@ -298,7 +293,7 @@ class PreOrderStrategyTest {
         assertEquals(allCodes.size(), uniqueCount,
                 "所有核销码必须是唯一的");
 
-        log.info("[PASS] ✅ 共生成{}个唯一核销码", uniqueCount);
+        log.info("[PASS] 共生成{}个唯一核销码", uniqueCount);
         allCodes.forEach(code -> log.info("  - 核销码: {}", code));
     }
 }

@@ -87,6 +87,8 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
     private SeatStrategyFactory seatStrategyFactory;
     @Resource
     private IOperationLogService operationLogService;
+    @Resource
+    private com.echo.monitor.OrderMetricsService orderMetricsService;
 
     @Resource
     private DefaultRedisScript<Long> seckillScript;
@@ -1288,9 +1290,9 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
      *   SET status = 2, pay_type = 1, pay_time = now(), points_used = {pointsToUse}, discount_amount = {discountAmount}
      *   WHERE id = {orderId}
      * <p>
-     * 积分抵扣计算公式：
-     *   discountAmount = pointsToUse / 10（单位：元）
-     *   实际抵扣上限 = payValue * 50%
+     * 积分抵扣计算公式（金额单位统一为分）：
+     *   discountAmount = pointsToUse × 10（10积分=1元=100分）
+     *   实际抵扣上限 = payValue × quantity × 50%
      * <p>
      * 赠送积分规则：
      *   固定赠送10积分（无论订单金额大小，统一奖励10积分）
@@ -1991,21 +1993,37 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             long frozenUnitPrice = preOrder.getPayValue() != null ? preOrder.getPayValue() : 0L;
             long orderAmount = frozenUnitPrice * preOrder.getQuantity();
             long maxDiscountAmount = orderAmount / 2;
-            long requestedDiscountAmount = usePoints / 10;
+            // 金额统一按分计算：10积分=1元=100分，避免与订单金额（分）跨单位比较
+            long requestedDiscountAmount = usePoints * 10L;
 
             if (requestedDiscountAmount > maxDiscountAmount) {
                 log.warn("[积分抵扣拒绝] 用户{}请求抵扣{}元，超过订单金额50%上限（{}元）",
+                        userId, requestedDiscountAmount / 100.0, maxDiscountAmount / 100.0);
+                orderMetricsService.recordPointsDiscountRejected(
                         userId, requestedDiscountAmount, maxDiscountAmount);
-                return Result.fail("积分抵扣不能超过订单金额的50%（最多可抵扣" + maxDiscountAmount + "元）");
+                return Result.fail("积分抵扣不能超过订单金额的50%（最多可抵扣" + maxDiscountAmount / 100 + "元）");
             }
 
             pointsToUse = usePoints;
             discountAmount = requestedDiscountAmount;
             log.info("[积分抵现] 用户{}使用{}积分，抵扣{}元（订单金额{}元，上限{}元）",
-                    userId, pointsToUse, discountAmount, orderAmount, maxDiscountAmount);
+                    userId, pointsToUse, discountAmount / 100.0, orderAmount / 100.0, maxDiscountAmount / 100.0);
         }
 
         // ========== 关键事务路径：任何异常直接抛出，@Transactional 回滚 ==========
+
+        // 抢占待支付预订单：以 temp_id + status=0 为条件的删除命中，即取得这张预订单的独占处理权，
+        // 并持有该行的排他锁直到事务提交。超时取消(0→4)、用户取消(0→4)、并发的重复支付请求
+        // 都以同一行 status=0 为前置条件，它们在行锁上排队，待本事务提交后读到该行已不存在，
+        // 条件写影响 0 行而自行退出。本事务后续任一步抛异常回滚时，该删除一并撤销，预订单恢复为待支付状态，
+        // 超时取消链路照常接手释放库存。
+        boolean claimed = preOrderService.remove(new QueryWrapper<PreOrder>()
+                .eq("temp_id", tempId)
+                .eq("status", PreOrderStatus.PENDING_PAYMENT.getCode()));
+        if (!claimed) {
+            log.warn("[支付拒绝] 预订单已被其他流程处理（已取消或已支付），tempId:{}", tempId);
+            return Result.fail("预订单已失效（已取消或已支付），请刷新订单列表");
+        }
 
         boolean isSeckillTicket = ticket.getType() != null && ticket.getType() == 1;
         if (isSeckillTicket) {
@@ -2020,9 +2038,10 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             );
 
             if (!seckillStockReduced) {
-                log.error("[支付-秒杀] MySQL乐观锁扣减失败，补偿Redis库存+清除用户购买标记，ticketId:{}, userId:{}, quantity:{}",
+                // MySQL 库存扣减失败时直接抛出：事务回滚撤销上面的预订单抢占，预订单回到待支付状态并继续持有
+                // Redis 预占额度；该额度由超时取消链路按 0→4 的同一把锁统一释放一次，Redis 与 MySQL 账目保持对齐。
+                log.error("[支付-秒杀] MySQL乐观锁扣减失败，回滚事务由超时取消统一释放预占，ticketId:{}, userId:{}, quantity:{}",
                         preOrder.getTicketId(), userId, seckillQty);
-                rollbackSeckillRedisFull(preOrder.getTicketId(), userId, seckillQty);
                 throw new com.echo.exception.BusinessException(
                         "秒杀库存校验失败，请重新下单",
                         org.springframework.http.HttpStatus.CONFLICT);
@@ -2045,9 +2064,8 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         }
         log.info("[支付成功] 策略模式拆单完成 - tempId:{}, 共创建{}个子订单", tempId, subOrders.size());
 
-        preOrderService.removeById(tempId);
         stringRedisTemplate.delete(RedisConstants.PENDING_PRE_ORDER + tempId);
-        log.info("[清理预订单] 预订单已删除，tempId:{}", tempId);
+        log.info("[清理预订单] 待支付缓存已清理，tempId:{}，预订单行已在抢占阶段消费", tempId);
 
         if (userInfo == null) {
             userInfo = new com.echo.entity.UserInfo();
@@ -2348,7 +2366,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             } else {
                 log.info("[取消-普通票] 回滚MySQL库存（下单时已预扣-N）+ 释放座位，ticketId:{}, userId:{}, quantity:{}",
                         ticketId, userId, cancelQuantity);
-                restoreNormalStockAndSeats(ticketId, cancelQuantity, orderId);
+                restoreNormalStockAndSeats(ticketId, cancelQuantity, orderId, userId);
             }
 
             preOrderService.removeById(orderId);
@@ -2365,6 +2383,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                         orderId,
                         userId,
                         ticketId,
+                        preOrder.getShowId(),
                         PreOrderStatus.PENDING_PAYMENT.getCode(),
                         com.echo.dto.OrderStatusDTO.CANCELLED(),
                         "用户主动取消预订单，cancelQuantity=" + cancelQuantity
@@ -2432,7 +2451,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         }
     }
 
-    private void restoreNormalStockAndSeats(Long ticketId, int quantity, String preOrderId) {
+    private void restoreNormalStockAndSeats(Long ticketId, int quantity, String preOrderId, Long userId) {
         boolean stockReleased = ticketService.update()
                 .setSql("stock = LEAST(total_stock, stock + " + quantity + ")")
                 .eq("id", ticketId)
@@ -2463,8 +2482,8 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                     .eq("pre_order_id", preOrderId)
                     .update();
             if (updated) {
-                String lockKey = RedisConstants.LOCK_SEAT_KEY + ticketId + ":" + seat.getId();
-                stringRedisTemplate.delete(lockKey);
+                // 按座位归属用户原子释放：同用户的新锁保留，其他用户的锁不触碰
+                seatService.releaseSeatLockIfOwned(ticketId, seat.getId(), userId);
                 releasedCount++;
             }
         }
@@ -2812,8 +2831,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                         seat.setOrderId(null);  // 清除订单关联
                         boolean updated = seatService.updateById(seat);
                         if (updated) {
-                            String lockKey = RedisConstants.LOCK_SEAT_KEY + order.getTicketId() + ":" + seat.getId();
-                            stringRedisTemplate.delete(lockKey);
+                            seatService.releaseSeatLockIfOwned(order.getTicketId(), seat.getId(), order.getUserId());
                             releasedCount++;
                             log.debug("[管理退款] 座位已释放，seatId:{}, ticketId:{}", seat.getId(), order.getTicketId());
                         } else {

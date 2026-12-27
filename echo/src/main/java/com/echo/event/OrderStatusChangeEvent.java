@@ -242,14 +242,15 @@ public class OrderStatusChangeEvent implements Serializable {
      * @param orderId    订单ID
      * @param userId     操作用户ID
      * @param ticketId   票种ID
+     * @param showId     演出ID
      * @param fromStatus 变更前状态码（可能为 0-预占 或 2-已支付）
      * @param toStatus   变更后状态DTO（通常为 OrderStatusDTO.CANCELLED()）
      * @param source     事件来源（SOURCE_USER 或 SOURCE_ADMIN）
      * @return 构建好的取消事件对象
      */
-    public static OrderStatusChangeEvent cancelEvent(String orderId, Long userId, Long ticketId,
+    public static OrderStatusChangeEvent cancelEvent(String orderId, Long userId, Long ticketId, Long showId,
                                                       Integer fromStatus, OrderStatusDTO toStatus, String source) {
-        return createBaseEvent(orderId, userId, ticketId, null, fromStatus, toStatus)
+        return createBaseEvent(orderId, userId, ticketId, showId, fromStatus, toStatus)
                 .eventType(EVENT_CANCEL)
                 .source(source)
                 .build();
@@ -292,13 +293,14 @@ public class OrderStatusChangeEvent implements Serializable {
      * @param orderId    订单ID
      * @param userId     下单用户ID
      * @param ticketId   票种ID
+     * @param showId     演出ID
      * @param fromStatus 变更前状态码（必须为 0-预占）
      * @param toStatus   变更后状态DTO（通常为 OrderStatusDTO.CANCELLED()）
      * @return 构建好的超时取消事件对象
      */
-    public static OrderStatusChangeEvent timeoutEvent(String orderId, Long userId, Long ticketId,
+    public static OrderStatusChangeEvent timeoutEvent(String orderId, Long userId, Long ticketId, Long showId,
                                                        Integer fromStatus, OrderStatusDTO toStatus) {
-        return createBaseEvent(orderId, userId, ticketId, null, fromStatus, toStatus)
+        return createBaseEvent(orderId, userId, ticketId, showId, fromStatus, toStatus)
                 .eventType(EVENT_TIMEOUT)
                 .source(SOURCE_SYSTEM_TIMEOUT)
                 .build();

@@ -157,6 +157,7 @@ CREATE TABLE `tb_seat` (
   `order_id` bigint unsigned DEFAULT NULL COMMENT '订单id',
   `pre_order_id` varchar(64) DEFAULT NULL COMMENT '预订单临时ID',
   PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_seat_position` (`ticket_id`,`area`,`row_num`,`col_num`),
   KEY `idx_ticket_id` (`ticket_id`),
   KEY `idx_ticket_status` (`ticket_id`,`status`),
   KEY `idx_seat_ticket_id` (`ticket_id`),

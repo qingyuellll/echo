@@ -6,6 +6,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import javax.validation.Valid;
+import javax.validation.constraints.AssertTrue;
 import javax.validation.constraints.Max;
 import javax.validation.constraints.Min;
 import javax.validation.constraints.NotBlank;
@@ -14,7 +15,9 @@ import javax.validation.constraints.NotNull;
 import javax.validation.constraints.Size;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 @Data
 @NoArgsConstructor
@@ -34,6 +37,35 @@ public class SeatBatchCreateDTO {
                 .mapToInt(area -> (area.getRows() != null ? area.getRows() : 0) *
                         (area.getCols() != null ? area.getCols() : 0))
                 .sum();
+    }
+
+    /**
+     * 校验区域配置生成的座位位置唯一：同一票种同一区域同一排同一座只允许出现一次。
+     * 与 tb_seat 唯一约束 uk_seat_position(ticket_id, area, row_num, col_num) 保持一致，
+     * 在写入数据库之前给出明确提示。
+     */
+    @AssertTrue(message = TicketMessages.AREA_POSITION_DUPLICATE)
+    public boolean isSeatPositionUnique() {
+        if (areas == null || areas.isEmpty()) {
+            return true;
+        }
+        Set<String> positions = new HashSet<>();
+        for (AreaConfig area : areas) {
+            if (area == null || area.getName() == null
+                    || area.getRows() == null || area.getCols() == null) {
+                continue; // 字段级校验由各自的注解负责
+            }
+            int startRow = area.getStartRow() != null ? area.getStartRow() : 0;
+            for (int row = 0; row < area.getRows(); row++) {
+                for (int col = 1; col <= area.getCols(); col++) {
+                    String position = area.getName() + "|" + (startRow + row) + "|" + col;
+                    if (!positions.add(position)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     public static SeatBatchCreateDTO of(AreaConfig... areaConfigs) {

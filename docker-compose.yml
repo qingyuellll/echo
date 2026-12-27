@@ -30,6 +30,11 @@ services:
       - --max_connections=1000
       - --innodb_buffer_pool_size=512M
       - --default-time-zone=+08:00
+      # Canal binlog 订阅依赖：开启 ROW 格式 binlog 与完整行镜像
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --server-id=1
     volumes:
       - mysql-data:/var/lib/mysql
       # 首次启动自动执行建表 + 灌数据（取自本地 echo 库的 dump）
@@ -64,6 +69,35 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+
+  # Canal Server：伪装成 MySQL 从库读取 binlog，推送 tb_show 行变更给后端缓存失效订阅器
+  canal:
+    image: canal/canal-server:v1.1.8
+    container_name: echo-canal
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Shanghai
+      canal.destinations: echo
+      canal.instance.mysql.slaveId: 12345
+      canal.instance.master.address: mysql:3306
+      canal.instance.dbUsername: canal
+      canal.instance.dbPassword: canal
+      canal.instance.connectionCharset: UTF-8
+      canal.instance.tsdb.enable: "false"
+      canal.instance.filter.regex: 'echo\.tb_show'
+    ports:
+      - "11111:11111"
+    networks:
+      - echo-net
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/11111'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
 
   rocketmq-namesrv:
     build:
@@ -115,6 +149,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      canal:
+        condition: service_started
       rocketmq-broker:
         condition: service_started
     environment:
@@ -127,6 +163,12 @@ services:
       REDIS_PORT: 6379
       REDIS_PASSWORD: ""
       ROCKETMQ_NAMESRV: rocketmq-namesrv:9876
+      # 开启 Canal binlog 订阅，作为缓存失效的提交后兜底
+      CANAL_ENABLED: "true"
+      CANAL_HOST: canal
+      CANAL_PORT: 11111
+      CANAL_DESTINATION: echo
+      CANAL_FILTER: 'echo\.tb_show'
       ECHO_IMAGE_ROOT: /data/imgs
       # 管理员引导通道令牌，留空即关闭；仅在需要重置超管密码时临时设置
       ADMIN_BOOTSTRAP_TOKEN: ${ADMIN_BOOTSTRAP_TOKEN:-}

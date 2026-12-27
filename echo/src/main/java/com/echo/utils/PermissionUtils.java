@@ -24,7 +24,7 @@ public class PermissionUtils {
      * @return true=超级管理员, false=非超级管理员或未登录
      */
     public static boolean isSuperAdmin() {
-        AdminDTO admin = UserHolder.getAdmin();
+        AdminDTO admin = readAdmin();
         if (admin == null) {
             log.warn("[权限校验] 用户未登录或无管理员信息");
             return false;
@@ -69,7 +69,7 @@ public class PermissionUtils {
      * @return true=已登录, false=未登录
      */
     public static boolean isAdminLoggedIn() {
-        return UserHolder.getAdmin() != null;
+        return readAdmin() != null;
     }
 
     /**
@@ -96,7 +96,7 @@ public class PermissionUtils {
      * @return 管理员ID，未登录返回null
      */
     public static Long getCurrentAdminId() {
-        AdminDTO admin = UserHolder.getAdmin();
+        AdminDTO admin = readAdmin();
         return admin != null ? admin.getId() : null;
     }
 
@@ -106,7 +106,21 @@ public class PermissionUtils {
      * @return 管理员名称，未登录返回"未知管理员"
      */
     public static String getCurrentAdminName() {
-        AdminDTO admin = UserHolder.getAdmin();
+        AdminDTO admin = readAdmin();
         return admin != null ? admin.getName() : "未知管理员";
+    }
+
+    /**
+     * 读取当前管理员上下文。
+     * <p>
+     * 权限判断采用失败即拒绝：上下文不可读取时按未登录处理，避免放行未授权请求。
+     */
+    private static AdminDTO readAdmin() {
+        try {
+            return UserHolder.getAdmin();
+        } catch (RuntimeException e) {
+            log.warn("[权限校验] 管理员上下文读取异常，按未登录处理: {}", e.getMessage());
+            return null;
+        }
     }
 }

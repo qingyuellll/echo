@@ -144,14 +144,6 @@ monitor/grafana-dist/
 monitor/grafana-data/
 monitor/grafana-logs/
 monitor/*.log
-
-# ===== 本机 nginx 发行包（含运行期上传的头像/博客配图，属他人数据）=====
-nginx-1.18.0/
-
-# ===== 压测账号与登录令牌清单（手机号+密码 / 有效 token）=====
-jmeter/users.csv
-jmeter/users-bench.csv
-
-# ===== 线程栈等临时诊断输出 =====
-probe-stack.txt
-*-stack.txt
+monitor/grafana-download/
+# 本地压测账号表（含手机号，不入库）
+jmeter/users*.csv

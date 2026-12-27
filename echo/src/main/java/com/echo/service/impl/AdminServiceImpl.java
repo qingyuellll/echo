@@ -5,6 +5,7 @@ import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.echo.component.ShowCacheInvalidator;
 import com.echo.constants.AppMessages;
 import com.echo.dto.*;
 import com.echo.entity.*;
@@ -85,6 +86,8 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
     private com.fasterxml.jackson.databind.ObjectMapper objectMapper;
     @Resource
     private com.echo.statemachine.OrderStateMachine orderStateMachine;
+    @Resource
+    private ShowCacheInvalidator showCacheInvalidator;
 
     /** 验证码重发最小间隔（秒）：距上次下发不足该值时拒绝重发 */
     private static final long CODE_RESEND_INTERVAL_SECONDS = 60L;
@@ -3061,24 +3064,8 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                 showService.updateById(showUpdate);
             }
 
-            // 关键：清除Redis缓存，确保下次查询获取最新值
-            try {
-                String cacheKey = CACHE_SHOW_KEY + showId;
-                stringRedisTemplate.delete(cacheKey);
-                log.info("[刷新平均票价] 已清除演出Redis缓存 - key:{}", cacheKey);
-
-                // 同时清除Caffeine本地缓存（通过MQ广播）
-                try {
-                    com.echo.message.CacheInvalidateMessage msg =
-                        com.echo.message.CacheInvalidateMessage.of(CACHE_SHOW_KEY, showId);
-                    rocketMQTemplate.syncSend(MqConstants.CACHE_INVALIDATE_TOPIC, msg);
-                    log.info("[刷新平均票价] 已发送MQ广播通知所有节点清除本地缓存 - showId:{}", showId);
-                } catch (Exception mqEx) {
-                    log.warn("[刷新平均票价] MQ广播失败（不影响主流程）- error:{}", mqEx.getMessage());
-                }
-            } catch (Exception redisEx) {
-                log.warn("[刷新平均票价] 清除Redis缓存失败（不影响主流程）- error:{}", redisEx.getMessage());
-            }
+            // 缓存失效挂到事务提交后：本地Caffeine、Redis与多节点广播统一由失效器处理
+            showCacheInvalidator.invalidateAfterCommit(showId);
 
             log.info("[刷新平均票价] 完成 - showId:{}", showId);
 

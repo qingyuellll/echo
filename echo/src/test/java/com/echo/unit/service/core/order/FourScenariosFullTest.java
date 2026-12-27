@@ -1,5 +1,6 @@
 package com.echo.unit.service.core.order;
 
+import com.baomidou.mybatisplus.extension.conditions.update.UpdateChainWrapper;
 import com.echo.dto.Result;
 import com.echo.dto.UserDTO;
 import com.echo.entity.*;
@@ -73,9 +74,17 @@ public class FourScenariosFullTest {
 
     private TicketOrderServiceImpl ticketOrderService;
 
+    /** 库存预扣使用的链式更新末端对象 */
+    private UpdateChainWrapper<Ticket> ticketUpdateChain;
+
     @BeforeEach
+    @SuppressWarnings("unchecked")
     void setUp() throws Exception {
         ticketOrderService = new TicketOrderServiceImpl();
+
+        ticketUpdateChain = mock(UpdateChainWrapper.class, org.mockito.Answers.RETURNS_SELF);
+        when(ticketService.update()).thenReturn(ticketUpdateChain);
+        when(ticketUpdateChain.update()).thenReturn(true);
 
         inject(ticketOrderService, "ticketService", ticketService);
         inject(ticketOrderService, "preOrderService", preOrderService);
@@ -98,6 +107,11 @@ public class FourScenariosFullTest {
         when(redisWorker.nextId(anyString())).thenReturn(1L);
 
         UserHolder.saveUser(newUser(1001L, "测试用户"));
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void tearDown() {
+        UserHolder.removeUser();
     }
 
     /** 通过反射注入 private 字段 */

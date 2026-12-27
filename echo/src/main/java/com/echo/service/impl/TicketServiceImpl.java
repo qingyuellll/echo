@@ -12,8 +12,11 @@ import com.echo.mapper.TicketMapper;
 import com.echo.service.ISeckillTicketService;
 import com.echo.service.ITicketOrderService;
 import com.echo.service.ITicketService;
+import com.echo.utils.DistributedLockUtils;
 import com.echo.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -47,6 +50,8 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
     private ISeckillTicketService seckillTicketService;
     @Resource
     private StringRedisTemplate stringRedisTemplate;
+    @Resource
+    private RedissonClient redissonClient;
     @Resource
     private com.echo.mapper.TicketOrderMapper ticketOrderMapper;
     @Lazy
@@ -186,13 +191,10 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
 
         String cacheKey = CACHE_TICKET_KEY + showId;
         String lockKey = "lock:cache:refresh:" + showId;
-        Boolean locked = false;
+        RLock lock = DistributedLockUtils.tryLock(redissonClient, lockKey);
 
         try {
-            locked = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(lockKey, "1", 10, TimeUnit.SECONDS);
-
-            if (!Boolean.TRUE.equals(locked)) {
+            if (lock == null) {
                 String cachedData = stringRedisTemplate.opsForValue().get(cacheKey);
                 if (cachedData != null) {
                     log.info("[刷新缓存] 其他线程正在刷新，跳过重复操作，showId:{}", showId);
@@ -254,13 +256,9 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
                 log.error("[刷新缓存] 降级也失败，showId:{}, error:{}", showId, ex.getMessage());
             }
         } finally {
-            if (Boolean.TRUE.equals(locked)) {
-                try {
-                    stringRedisTemplate.delete(lockKey);
-                    log.debug("[刷新缓存] 已释放分布式锁，key:{}", lockKey);
-                } catch (Exception lockEx) {
-                    log.warn("[刷新缓存] 释放锁失败（10秒后自动过期），key:{}, error:{}", lockKey, lockEx.getMessage());
-                }
+            if (lock != null) {
+                DistributedLockUtils.unlock(lock);
+                log.debug("[刷新缓存] 已释放分布式锁，key:{}", lockKey);
             }
         }
     }
@@ -368,7 +366,7 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
     @Transactional(rollbackFor = Exception.class)
     public void addSeckillTicket(Ticket ticket) {
         String lockKey = null;
-        Boolean locked = false;
+        RLock lock = null;
 
         try {
             // 1. 参数校验
@@ -404,10 +402,9 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
 
             lockKey = "lock:seckill:add:" + ticket.getShowId();
             try {
-                locked = stringRedisTemplate.opsForValue()
-                        .setIfAbsent(lockKey, "1", 30, java.util.concurrent.TimeUnit.SECONDS);
+                lock = DistributedLockUtils.tryLock(redissonClient, lockKey);
 
-                if (!Boolean.TRUE.equals(locked)) {
+                if (lock == null) {
                     log.warn("[新增秒杀票] 获取分布式锁失败，可能存在并发操作，showId:{}", ticket.getShowId());
                     throw com.echo.exception.ServiceUnavailableException.ofServiceUnavailable("操作过于频繁，请稍后再试（锁竞争）");
                 }
@@ -497,13 +494,10 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
             log.error("[新增秒杀票] 系统异常，error:{}", e.getMessage(), e);
             throw new BusinessException(AppMessages.format(AppMessages.TICKET_SECKILL_CREATE_FAIL_PREFIX, e.getMessage()), org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR, e);
         } finally {
-            if (Boolean.TRUE.equals(locked)) {
-                try {
-                    stringRedisTemplate.delete(lockKey);
-                    log.info("[新增秒杀票] 已释放分布式锁，key:{}", lockKey);
-                } catch (Exception lockEx) {
-                    log.error("[新增秒杀票] 释放分布式锁失败（30秒后自动过期），key:{}, error:{}", lockKey, lockEx.getMessage());
-                }
+            if (lock != null) {
+                // 锁跟随事务释放：提交或回滚完成后，下一个请求才能进入并读到已提交结果
+                DistributedLockUtils.unlockAfterTransaction(lock);
+                log.info("[新增秒杀票] 已安排释放分布式锁，key:{}", lockKey);
             }
         }
     }

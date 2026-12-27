@@ -3,6 +3,7 @@ package com.echo.performance;
 import com.echo.dto.BatchOperationDTO;
 import com.echo.service.IAdminService;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
@@ -15,8 +16,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * 依赖真实 MySQL、Redis、RocketMQ 与已登录管理员的性能压测。
+ * 默认跳过；在具备集成环境时设置 ECHO_RUN_INTEGRATION_TESTS=true 运行。
+ */
 @SpringBootTest(webEnvironment = WebEnvironment.NONE)
 @ActiveProfiles("integration")
+@EnabledIfEnvironmentVariable(named = "ECHO_RUN_INTEGRATION_TESTS", matches = "true")
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 @DisplayName("Batch Operation Performance Test")
 public class BatchOperationPerformanceTest {

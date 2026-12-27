@@ -3,7 +3,7 @@
 // Node.js环境（测试）：直接连接后端
 const BASE_URL = (typeof window !== 'undefined')
   ? '/api'  // 浏览器环境
-  : (process.env.API_BASE_URL || 'http://localhost:8081/api')  // Node.js/测试环境
+  : (process.env.API_BASE_URL || 'http://localhost:8081')  // Node.js/测试环境直连后端
 
 // 🔒 API安全配置
 const API_CONFIG = {
@@ -106,6 +106,24 @@ function sanitizeForLogging(data) {
 }
 
 /**
+ * 把请求体解析为可脱敏的对象：JSON 字符串先解析，FormData 与二进制一律不输出内容。
+ */
+function parseBodyForLogging(body) {
+  if (body == null) return null
+  if (typeof body === 'string') {
+    try {
+      return JSON.parse(body)
+    } catch (e) {
+      return body.substring(0, 200)
+    }
+  }
+  if (typeof FormData !== 'undefined' && body instanceof FormData) {
+    return '[FormData]'
+  }
+  return body
+}
+
+/**
  * 📝 记录API请求日志
  */
 function logRequest(method, url, data, duration, success, error) {
@@ -113,7 +131,7 @@ function logRequest(method, url, data, duration, success, error) {
     timestamp: new Date().toISOString(),
     method,
     url: url.substring(0, 50) + (url.length > 50 ? '...' : ''),
-    data: data ? sanitizeForLogging(data) : null,
+    data: data ? sanitizeForLogging(parseBodyForLogging(data)) : null,
     duration: `${duration}ms`,
     success,
     error: error?.message || null
@@ -169,7 +187,7 @@ async function requestWithRetry(url, options = {}, retryCount = 0) {
       signal: AbortSignal.timeout(API_CONFIG.timeout)  // 超时控制
     }
 
-    console.log(`[API] 发起请求: ${method} ${url}`, sanitizeForLogging(options.body ? JSON.parse(options.body) : null))
+    console.log(`[API] 发起请求: ${method} ${url}`, sanitizeForLogging(parseBodyForLogging(options.body)))
 
     let response
     try {
@@ -251,10 +269,12 @@ async function requestWithRetry(url, options = {}, retryCount = 0) {
   } catch (error) {
     const duration = Date.now() - startTime
 
-    // 判断是否应该重试
+    // 自动重试仅限安全方法（GET/HEAD/OPTIONS）：POST/PUT/DELETE 等写操作重复提交
+    // 会造成重复建单/重复审批，网络失败应由调用方显式重试或走状态查询接口
     const shouldRetry =
       retryCount < API_CONFIG.maxRetries &&
       isRetryableError(error) &&
+      ['GET', 'HEAD', 'OPTIONS'].includes(method) &&
       !options._noRetry  // 可通过选项禁用重试
 
     if (shouldRetry) {

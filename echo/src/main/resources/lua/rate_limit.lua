@@ -19,7 +19,7 @@
 --
 -- 调用方：
 --   rate:seckill:user:{userId}  capacity=5   window=1
---   rate:seckill:global         capacity=1000 window=1
+--   rate:seckill:global         capacity=5000 window=1
 --   rate:order:user:{userId}    capacity=5   window=60
 -- ============================================================
 

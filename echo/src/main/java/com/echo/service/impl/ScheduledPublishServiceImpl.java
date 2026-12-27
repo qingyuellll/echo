@@ -2,18 +2,17 @@ package com.echo.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.echo.component.ShowCacheInvalidator;
 import com.echo.entity.SeckillTicket;
 import com.echo.entity.Show;
 import com.echo.entity.Ticket;
 import com.echo.enums.NotificationType;
 import com.echo.enums.ShowStatus;
 import com.echo.enums.TicketStatus;
-import com.echo.message.CacheInvalidateMessage;
 import com.echo.service.IScheduledPublishService;
 import com.echo.service.ISeckillTicketService;
 import com.echo.service.IShowService;
 import com.echo.service.ITicketService;
-import com.echo.utils.MqConstants;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.redisson.api.RLock;
@@ -53,6 +52,9 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
 
     @Resource
     private RocketMQTemplate rocketMQTemplate;
+
+    @Resource
+    private ShowCacheInvalidator showCacheInvalidator;
 
     @Resource
     private org.redisson.api.RedissonClient redissonClient;
@@ -235,35 +237,21 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
                 log.warn("[秒杀自动下架] 批量更新返回 false（可能已全部下架或无匹配记录）");
             }
 
-            // 4. 【修复】真正清理相关缓存：清除 Redis + 广播 Caffeine 失效
+            // 4. 缓存失效统一挂到事务提交后：票种列表与演出详情一起失效
             try {
+                java.util.Set<Long> affectedShowIds = new java.util.LinkedHashSet<>();
                 for (Long ticketId : expiredTicketIds) {
                     Ticket ticket = ticketService.getById(ticketId);
                     if (ticket != null && ticket.getShowId() != null) {
-                        Long showId = ticket.getShowId();
-
-                        // 清除 Redis 演出票种缓存
-                        String ticketCacheKey = CACHE_TICKET_KEY + showId;
-                        stringRedisTemplate.delete(ticketCacheKey);
-                        log.debug("[秒杀自动下架] 已清除 Redis 票种缓存 - showId:{}, key:{}",
-                                showId, ticketCacheKey);
-
-                        // 清除 Redis 演出详情缓存
-                        String showCacheKey = CACHE_SHOW_KEY + showId;
-                        stringRedisTemplate.delete(showCacheKey);
-                        log.debug("[秒杀自动下架] 已清除 Redis 演出详情缓存 - showId:{}, key:{}",
-                                showId, showCacheKey);
-
-                        // 通过 RocketMQ 广播通知所有节点清除本地 Caffeine 缓存
-                        CacheInvalidateMessage msg = CacheInvalidateMessage.of(CACHE_SHOW_KEY, showId);
-                        rocketMQTemplate.syncSend(MqConstants.CACHE_INVALIDATE_TOPIC, msg);
-                        log.debug("[秒杀自动下架] RocketMQ 广播已发送，Caffeine 本地缓存将失效 - showId:{}",
-                                showId);
+                        affectedShowIds.add(ticket.getShowId());
                     }
                 }
-                log.info("[秒杀自动下架] 缓存清理完成，ticketIds: {}", expiredTicketIds);
+                for (Long showId : affectedShowIds) {
+                    showCacheInvalidator.invalidateAllAfterCommit(showId);
+                }
+                log.info("[秒杀自动下架] 已注册缓存失效，showIds: {}", affectedShowIds);
             } catch (Exception cacheEx) {
-                log.warn("[秒杀自动下架] 缓存清理失败（不影响主流程）: {}", cacheEx.getMessage());
+                log.warn("[秒杀自动下架] 缓存失效注册失败（不影响主流程）: {}", cacheEx.getMessage());
             }
 
         } else {
@@ -340,22 +328,12 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
     }
 
     /**
-     * 清理单个演出的缓存（Redis + Caffeine广播）
+     * 清理单个演出的详情缓存：事务提交后执行本地删除与广播失效
      *
      * @param showId 演出ID
      */
     private void invalidateShowCache(Long showId) {
-        if (showId == null) return;
-
-        // 清除 Redis 演出详情缓存
-        String showCacheKey = CACHE_SHOW_KEY + showId;
-        stringRedisTemplate.delete(showCacheKey);
-        log.debug("[缓存清理] 已清除 Redis 演出缓存 - showId:{}, key:{}", showId, showCacheKey);
-
-        // 广播 Caffeine 缓存失效（多节点同步）
-        CacheInvalidateMessage msg = CacheInvalidateMessage.of(CACHE_SHOW_KEY, showId);
-        rocketMQTemplate.syncSend(MqConstants.CACHE_INVALIDATE_TOPIC, msg);
-        log.debug("[缓存清理] RocketMQ 广播已发送 - showId:{}", showId);
+        showCacheInvalidator.invalidateAfterCommit(showId);
     }
 
     /**
@@ -494,31 +472,12 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
     }
 
     /**
-     * 清除演出关联的票种缓存（内部方法）
+     * 清除演出关联的票种列表与演出详情缓存：事务提交后统一失效
      *
      * @param showId 演出ID
      */
     private void invalidateTicketCache(Long showId) {
-        if (showId == null) {
-            return;
-        }
-        try {
-            // 清除 Redis 演出票种缓存
-            String ticketCacheKey = CACHE_TICKET_KEY + showId;
-            stringRedisTemplate.delete(ticketCacheKey);
-
-            // 清除 Redis 演出详情缓存
-            String showCacheKey = CACHE_SHOW_KEY + showId;
-            stringRedisTemplate.delete(showCacheKey);
-
-            // 广播 Caffeine 缓存失效
-            CacheInvalidateMessage msg = CacheInvalidateMessage.of(CACHE_SHOW_KEY, showId);
-            rocketMQTemplate.syncSend(MqConstants.CACHE_INVALIDATE_TOPIC, msg);
-
-            log.debug("[缓存清理] 已清理演出缓存 - showId:{}", showId);
-        } catch (Exception e) {
-            log.warn("[缓存清理] 清理失败 - showId:{}, error:{}", showId, e.getMessage());
-        }
+        showCacheInvalidator.invalidateAllAfterCommit(showId);
     }
 
 }

@@ -10,15 +10,15 @@ import com.echo.service.ITicketOrderService;
 import com.echo.service.ITicketService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -45,8 +45,8 @@ public class DataRepairScript implements CommandLineRunner {
     /** 票种服务 */
     private final ITicketService ticketService;
 
-    /** Redis字符串操作模板（用于分布式锁） */
-    private final StringRedisTemplate stringRedisTemplate;
+    /** Redisson客户端（分布式锁） */
+    private final RedissonClient redissonClient;
 
     /** 订单状态：已支付 */
     private static final int ORDER_STATUS_PAID = 2;
@@ -59,9 +59,6 @@ public class DataRepairScript implements CommandLineRunner {
 
     /** 分布式锁Key（防止多实例并发执行） */
     private static final String REPAIR_LOCK_KEY = "data:repair:lock";
-
-    /** 分布式锁超时时间（秒）- 足够完成修复操作 */
-    private static final long LOCK_TIMEOUT_SECONDS = 300L;
 
     /**
      * CommandLineRunner启动入口（应用启动时自动执行）
@@ -82,14 +79,14 @@ public class DataRepairScript implements CommandLineRunner {
             return;
         }
 
+        RLock lock = DistributedLockUtils.tryLock(redissonClient, REPAIR_LOCK_KEY);
+        if (lock == null) {
+            log.info("[数据修复] 未获取到分布式锁，跳过（另一实例可能正在执行）");
+            return;
+        }
+
         RepairResult result = new RepairResult();
-
         try {
-            if (!acquireRepairLock()) {
-                log.info("[数据修复] 未获取到分布式锁，跳过（另一实例可能正在执行）");
-                return;
-            }
-
             log.info("[数据修复] 开始自动执行...");
             long startTime = System.currentTimeMillis();
 
@@ -102,36 +99,7 @@ public class DataRepairScript implements CommandLineRunner {
         } catch (Exception e) {
             log.error("[数据修复] 脚本执行失败", e);
         } finally {
-            releaseRepairLock();
-        }
-    }
-
-    /**
-     * 获取分布式锁
-     *
-     * @return 是否成功获取锁
-     */
-    private boolean acquireRepairLock() {
-        try {
-            Boolean locked = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(REPAIR_LOCK_KEY,
-                            String.valueOf(System.currentTimeMillis()),
-                            LOCK_TIMEOUT_SECONDS,
-                            TimeUnit.SECONDS);
-            return Boolean.TRUE.equals(locked);
-        } catch (Exception e) {
-            log.warn("[数据修复] 获取分布式锁异常，继续执行 - error:{}", e.getMessage());
-            return true;
-        }
-    }
-
-    /**
-     * 释放分布式锁
-     */
-    private void releaseRepairLock() {
-        try {
-            stringRedisTemplate.delete(REPAIR_LOCK_KEY);
-        } catch (Exception ignored) {
+            DistributedLockUtils.unlock(lock);
         }
     }
 

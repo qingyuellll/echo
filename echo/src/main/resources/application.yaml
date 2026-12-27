@@ -202,8 +202,21 @@ echo:
     # 秒杀排队队列容量上限（ZADD按用户去重，正常量=真实用户数；超限快速失败，防恶意灌队列）
     queue-max-size: 100000
   cache:
-    # 延迟双删-④：二次删除的RocketMQ延时级别（3=10秒），覆盖主从延迟窗口
+    # 延时二次删除使用的RocketMQ延时级别（3=10秒），覆盖主从延迟与并发读写窗口
     double-delete-delay-level: 3
+  canal:
+    # Canal binlog 订阅：默认关闭，部署环境通过 CANAL_ENABLED=true 开启
+    enabled: ${CANAL_ENABLED:false}
+    host: ${CANAL_HOST:127.0.0.1}
+    port: ${CANAL_PORT:11111}
+    destination: ${CANAL_DESTINATION:echo}
+    username: ${CANAL_USERNAME:}
+    password: ${CANAL_PASSWORD:}
+    # 只订阅 echo 库的演出表，Canal 服务端与客户端使用同一过滤表达式
+    filter: "${CANAL_FILTER:echo\\.tb_show}"
+    batch-size: ${CANAL_BATCH_SIZE:200}
+    idle-sleep-ms: ${CANAL_IDLE_SLEEP_MS:200}
+    reconnect-interval-ms: ${CANAL_RECONNECT_INTERVAL_MS:5000}
   mvc:
     fully-public:
       # 错误转发路径必须公开：容器把 404/500 等异常转发到 /error，

@@ -20,11 +20,14 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -62,6 +65,12 @@ class TicketServiceImplComprehensiveTest {
     @Mock
     private ValueOperations<String, String> valueOperations;
 
+    @Mock
+    private RedissonClient redissonClient;
+
+    @Mock
+    private RLock rLock;
+
     // ==================== 被测试对象 (SUT) ====================
     
     @InjectMocks
@@ -75,7 +84,7 @@ class TicketServiceImplComprehensiveTest {
     private SeckillTicket seckillConfig;
 
     @BeforeEach
-    void initTestData() {
+    void initTestData() throws InterruptedException {
         now = LocalDateTime.now();
 
         normalTicket = new Ticket();
@@ -106,6 +115,9 @@ class TicketServiceImplComprehensiveTest {
         seckillConfig.setEndTime(seckillTicket.getEndTime());
 
         lenient().when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        lenient().when(redissonClient.getLock(anyString())).thenReturn(rLock);
+        lenient().when(rLock.tryLock(anyLong(), any(TimeUnit.class))).thenReturn(true);
+        lenient().when(rLock.isHeldByCurrentThread()).thenReturn(true);
     }
 
     // ========================================================================
@@ -353,11 +365,11 @@ class TicketServiceImplComprehensiveTest {
         @Test
         @Order(41)
         @DisplayName("5.2 分布式锁竞争 - 抛出 RuntimeException")
-        void lockContention_throwsRuntimeException() {
+        void lockContention_throwsRuntimeException() throws InterruptedException {
             Ticket ticket = validSeckillTicket();
 
-            lenient().when(valueOperations.setIfAbsent(anyString(), anyString(), anyLong(), any()))
-                .thenReturn(false); // ✅ 修正：使用 anyLong()
+            lenient().when(rLock.tryLock(anyLong(), any(TimeUnit.class)))
+                .thenReturn(false); // 模拟锁被其他实例持有
 
             RuntimeException ex = assertThrows(
                 RuntimeException.class,

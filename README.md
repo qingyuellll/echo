@@ -92,26 +92,11 @@ echo/
 ├── docs/           项目文档
 ├── deploy/         部署资源
 ├── jmeter/         压测计划与脚本
-├── monitor/        Prometheus 抓取配置与 Grafana 面板
 ├── rocketmq/       本地 Broker 配置与主题初始化
 ├── 启动/           Windows 启停脚本
 └── docker-compose.yml
 ```
 
-## 仓库内容说明
-
-仓库只保留源码、脚本、文档与部署配置。以下运行期数据不入库，需在本地自行生成：
-
-| 未入库内容 | 说明 |
-|---|---|
-| `nginx-1.18.0/` | 本机 nginx 发行包，以及运行期上传的图片（头像、演出/博客配图） |
-| `deploy/imgs/`、`deploy/logs/` | 容器挂载的上传目录与构建日志 |
-| `deploy/mysql-init/01-echo-init.sql` | 含业务数据的初始化 dump；建表结构见同目录 `01-schema.sql` |
-| `jmeter/users*.csv`、`tokens*.csv`、`bench/` | 压测账号、登录令牌与压测结果文件 |
-| `*.rdb`、`*.log`、`probe-stack.txt` | Redis 快照、运行日志、线程栈 |
-
-压测账号用 `jmeter/gen-tokens.js` 重新生成，建表与初始化按 `docs/DEPLOY-部署文档.md` 操作。
-
 ## 许可
 
-本项目开源用于学习与作品展示，可自由阅读、克隆与参考；商用前请先联系作者。
+私有项目，保留所有权利。

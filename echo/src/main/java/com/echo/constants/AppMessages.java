@@ -370,6 +370,7 @@ public final class AppMessages {
     public static final String SEAT_LOCK_SUCCESS = SystemMessages.SEAT_LOCK_SUCCESS;
     public static final String SEAT_UNLOCK_SUCCESS = SystemMessages.SEAT_UNLOCK_SUCCESS;
     public static final String SEAT_AREA_CONFIG_EMPTY = SystemMessages.SEAT_AREA_CONFIG_EMPTY;
+    public static final String SEAT_AREA_POSITION_DUPLICATE = SystemMessages.SEAT_AREA_POSITION_DUPLICATE;
     public static final String SEAT_NOT_FOUND = SystemMessages.SEAT_NOT_FOUND;
     public static final String SEAT_LOCKED = SystemMessages.SEAT_LOCKED;
     public static final String SEAT_SOLD = SystemMessages.SEAT_SOLD;

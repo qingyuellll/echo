@@ -105,13 +105,16 @@ public class AuthComponent {
 
     /**
      * 记录一次登录失败，返回当前累计失败次数（原子操作）
+     * <p>
+     * 失败计数窗口固定为 LOGIN_FAIL_LOCK_TTL 秒（15 分钟），
+     * atomic_counter.lua 的 ARGV[1] 单位是秒，直接传入常量值
      */
     public long recordLoginFail(String failKey) {
         try {
             Long count = stringRedisTemplate.execute(
                     atomicCounterScript,
                     Collections.singletonList(failKey),
-                    String.valueOf(RedisConstants.LOGIN_FAIL_LOCK_TTL * 60)
+                    String.valueOf(RedisConstants.LOGIN_FAIL_LOCK_TTL)
             );
             return count != null && count > 0 ? count : 0;
         } catch (Exception e) {

@@ -117,6 +117,9 @@ public final class TicketMessages {
     public static final String START_ROW_NOT_EMPTY = "起始排号不能为空";
     public static final String START_ROW_MIN = "起始排号不能小于0";
 
+    /** 座位位置唯一 */
+    public static final String AREA_POSITION_DUPLICATE = "座位区域配置存在重复座位（同一区域同一排同一座），请检查区域名称与排号设置";
+
     // ==================== Entity字段校验相关（票种/秒杀票/座位/评价）====================
 
     /** 票种 */

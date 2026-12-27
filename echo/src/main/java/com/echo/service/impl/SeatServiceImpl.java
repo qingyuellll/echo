@@ -10,6 +10,7 @@ import com.echo.entity.Seat;
 import com.echo.mapper.SeatMapper;
 import com.echo.service.ISeatService;
 import com.echo.utils.RedisConstants;
+import com.echo.utils.SeatLockUtils;
 import com.echo.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -98,42 +99,45 @@ public class SeatServiceImpl extends ServiceImpl<SeatMapper, Seat> implements IS
         }
         log.info("[锁座] 票种状态验证通过，ticketId:{}, userId:{}", ticketId, user.getId());
 
-        String lockKey = RedisConstants.LOCK_SEAT_KEY + ticketId + ":" + seatId;
+        String lockKey = SeatLockUtils.buildKey(ticketId, seatId);
+        String lockToken = SeatLockUtils.newToken(user.getId());
+        boolean lockOwned = false;
 
         try {
-            // 先抢占 Redis 分布式锁（原子操作，防并发超卖）
+            // 先抢占 Redis 分布式锁：锁值为"用户ID:唯一令牌"，既标记座位归属，也区分同一用户的每次加锁
             Boolean locked = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(lockKey, user.getId().toString(), RedisConstants.LOCK_SEAT_TTL, TimeUnit.SECONDS);
+                    .setIfAbsent(lockKey, lockToken, RedisConstants.LOCK_SEAT_TTL, TimeUnit.SECONDS);
 
             if (!Boolean.TRUE.equals(locked)) {
-                // 锁已被他人持有，检查是否为自己持有（TTL 内重复请求）
+                // 锁已被持有：当前用户已占用该座位时按幂等成功返回
                 String lockHolder = stringRedisTemplate.opsForValue().get(lockKey);
-                if (lockHolder != null && lockHolder.equals(user.getId().toString())) {
+                if (SeatLockUtils.isHeldByUser(lockHolder, user.getId())) {
                     log.info("[锁座] 用户已锁定该座位，seatId:{}", seatId);
                     return Result.ok();
                 }
                 return Result.fail(AppMessages.SEAT_LOCKED);
             }
+            lockOwned = true;
 
             // 获得 Redis 锁后，再验证座位状态（TOCTOU 窗口在锁保护下无害）
             Seat seat = getById(seatId);
             if (seat == null) {
-                // 座位不存在，释放 Redis 锁并返回
-                stringRedisTemplate.delete(lockKey);
+                // 座位不存在，释放本次持有的锁并返回
+                releaseLockIfOwned(lockKey, lockToken);
                 return Result.fail(AppMessages.SEAT_NOT_FOUND);
             }
             if (!seat.getTicketId().equals(ticketId)) {
-                stringRedisTemplate.delete(lockKey);
+                releaseLockIfOwned(lockKey, lockToken);
                 return Result.fail(AppMessages.SEAT_NOT_FOUND);
             }
             if (seat.getStatus() == 2) {
-                // 座位已售，释放 Redis 锁并返回
-                stringRedisTemplate.delete(lockKey);
+                // 座位已售，释放本次持有的锁并返回
+                releaseLockIfOwned(lockKey, lockToken);
                 return Result.fail(AppMessages.SEAT_SOLD);
             }
             if (seat.getStatus() == 1 && !Objects.equals(seat.getOrderId(), user.getId())) {
-                // 座位已被他人锁定，释放 Redis 锁并返回
-                stringRedisTemplate.delete(lockKey);
+                // 座位已被他人锁定，释放本次持有的锁并返回
+                releaseLockIfOwned(lockKey, lockToken);
                 return Result.fail(AppMessages.SEAT_LOCKED);
             }
 
@@ -146,11 +150,9 @@ public class SeatServiceImpl extends ServiceImpl<SeatMapper, Seat> implements IS
             return Result.ok(seat);
 
         } catch (Exception e) {
-            // 任何异常都尝试释放锁，避免锁泄漏
-            try {
-                stringRedisTemplate.delete(lockKey);
-            } catch (Exception lockEx) {
-                log.warn("[锁座-释放Redis锁失败] ticketId:{}, seatId:{}, lockKey:{}, error:{}", ticketId, seatId, lockKey, lockEx.getMessage());
+            // 异常路径仅释放本次加锁持有的令牌，锁已过期并被接管时自动跳过删除
+            if (lockOwned) {
+                releaseLockIfOwned(lockKey, lockToken);
             }
             log.error("[锁座失败] ticketId:{}, seatId:{}, userId:{}, error:{}", ticketId, seatId, user.getId(), e.getMessage(), e);
             return Result.fail(AppMessages.SEAT_LOCK_FAIL);
@@ -169,13 +171,8 @@ public class SeatServiceImpl extends ServiceImpl<SeatMapper, Seat> implements IS
             return Result.fail(AppMessages.SEAT_NOT_FOUND);
         }
 
-        String lockKey = RedisConstants.LOCK_SEAT_KEY + ticketId + ":" + seatId;
-        Long result = stringRedisTemplate.execute(
-                unlockSimpleScript,
-                Collections.singletonList(lockKey),
-                user.getId().toString());
-
-        if (result == null || result == 0) {
+        String lockKey = SeatLockUtils.buildKey(ticketId, seatId);
+        if (!releaseSeatLockByUser(lockKey, user.getId())) {
             return Result.fail(AppMessages.SEAT_NOT_LOCKED);
         }
 
@@ -233,6 +230,52 @@ public class SeatServiceImpl extends ServiceImpl<SeatMapper, Seat> implements IS
                         .reduce((a, b) -> a + ", " + b).orElse(""));
 
         return Result.ok(Map.of("ticketId", ticketId, "totalSeats", totalSeats));
+    }
+
+    /**
+     * 按持有用户原子释放座位锁：读取当前锁值校验归属用户，再以完整锁值做 compare-and-delete。
+     * 读取与删除之间锁被其他用户接管时比对失败，保护新持有者的锁。
+     */
+    @Override
+    public boolean releaseSeatLockIfOwned(Long ticketId, Long seatId, Long userId) {
+        if (ticketId == null || seatId == null || userId == null) {
+            return false;
+        }
+        return releaseSeatLockByUser(SeatLockUtils.buildKey(ticketId, seatId), userId);
+    }
+
+    /**
+     * 按本次加锁令牌释放锁：锁值匹配才删除，锁已被新持有者接管时保持现状
+     */
+    private void releaseLockIfOwned(String lockKey, String lockToken) {
+        try {
+            stringRedisTemplate.execute(
+                    unlockSimpleScript,
+                    Collections.singletonList(lockKey),
+                    lockToken);
+        } catch (Exception e) {
+            log.warn("[锁座-释放Redis锁失败] lockKey:{}, error:{}", lockKey, e.getMessage());
+        }
+    }
+
+    /**
+     * 读取锁值并校验归属用户后原子释放
+     */
+    private boolean releaseSeatLockByUser(String lockKey, Long userId) {
+        try {
+            String lockHolder = stringRedisTemplate.opsForValue().get(lockKey);
+            if (!SeatLockUtils.isHeldByUser(lockHolder, userId)) {
+                return false;
+            }
+            Long result = stringRedisTemplate.execute(
+                    unlockSimpleScript,
+                    Collections.singletonList(lockKey),
+                    lockHolder);
+            return result != null && result > 0;
+        } catch (Exception e) {
+            log.warn("[座位锁] 按用户释放座位锁异常 - lockKey:{}, error:{}", lockKey, e.getMessage());
+            return false;
+        }
     }
 
     /**

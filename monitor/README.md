@@ -12,9 +12,9 @@ Prometheus :9090   ──── 查询 ────▶  Grafana :3000  (面板 u
 | 组件 | 版本 | 地址 | 数据目录 |
 |---|---|---|---|
 | Prometheus | 2.53.1 | http://localhost:9090 | `prometheus-data/` |
-| Grafana | 11.1.0 | http://localhost:3000 | `grafana-data/` |
+| Grafana | 11.6.16 | http://localhost:3000 | `grafana-data/` |
 
-Grafana 登录 `admin / admin`；同时开了匿名 Editor（`GF_AUTH_ANONYMOUS_ENABLED=true`），直接打开链接就能看。
+Grafana 登录 `admin / admin`；同时开启匿名访问（`GF_AUTH_ANONYMOUS_ENABLED=true`），匿名角色为 Viewer，直接打开链接就能看。需要编辑面板时用 `admin` 登录。
 
 ## 启动 / 停止
 
@@ -39,7 +39,9 @@ curl -X POST http://localhost:9090/-/reload
 | `dashboards/echo-dashboard.json` | 面板定义（14 个图），uid `echo-dashboard` |
 | `grafana-provisioning/datasources/datasource.yml` | 自动注册 Prometheus 数据源，uid `prom-echo`，设为默认 |
 | `grafana-provisioning/dashboards/dashboard-provider.yml` | 自动扫描 `dashboards/` 目录加载面板 |
+| `grafana-provisioning/alerting/` `plugins/` `access-control/` | Grafana 固定读取的 provisioning 子目录；空目录用 `.gitkeep` 保留，缺失会在启动日志中报错 |
 | `prometheus-data/` `grafana-data/` | 时序数据 / Grafana 元数据库，别删 |
+| `grafana-data/plugins/` | Grafana 外部插件目录，启动脚本通过 `GF_PATHS_PLUGINS` 指向此处 |
 | `prometheus-2.53.1.windows-amd64/` `grafana-dist/` | 二进制本体 |
 | `dashboard-screenshot.png` | 面板实拍图，效果见下 |
 

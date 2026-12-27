@@ -1,14 +1,12 @@
 @echo off
 setlocal enabledelayedexpansion
 
-rem 项目根目录：默认取本脚本所在目录的上一级，也可用环境变量 ECHO_DIR 覆盖
-if not defined ECHO_DIR for %%i in ("%~dp0..") do set ECHO_DIR=%%~fi
-rem 本地中间件目录：改成你自己机器上的实际安装位置，或用同名环境变量覆盖
-if not defined ROCKETMQ_HOME set ROCKETMQ_HOME=D:\rocketmq
-if not defined REDIS_DIR set REDIS_DIR=D:\redis
-set ADMIN_DIR=%ECHO_DIR%\admin
-set USER_DIR=%ECHO_DIR%\user
-set BACKEND_DIR=%ECHO_DIR%\echo
+set ECHO_DIR=D:\echo
+set ROCKETMQ_HOME=D:\study\rocketmq-5.3.4
+set REDIS_DIR=D:\study\Redis-7.0.13\Redis-7.0.13-Windows-x64-msys2
+set ADMIN_DIR=D:\echo\admin
+set USER_DIR=D:\echo\user
+set BACKEND_DIR=D:\echo\echo
 
 echo ============================================
 echo   Echo 项目一键启动
@@ -70,11 +68,12 @@ if exist "%PROM_DIR%\prometheus.exe" (
 timeout /t 3 /nobreak >nul
 
 echo [6/8] 正在启动 Grafana 监控面板 ...
-set GRAFANA_HOME=%ECHO_DIR%\monitor\grafana-dist\grafana-v11.1.0
+set GRAFANA_HOME=%ECHO_DIR%\monitor\grafana-dist\grafana-11.6.16
 if exist "%GRAFANA_HOME%\bin\grafana-server.exe" (
     if not exist "%ECHO_DIR%\monitor\grafana-data" mkdir "%ECHO_DIR%\monitor\grafana-data"
     if not exist "%ECHO_DIR%\monitor\grafana-logs" mkdir "%ECHO_DIR%\monitor\grafana-logs"
-    start "Grafana" cmd /k "chcp 65001 >nul & set GF_PATHS_PROVISIONING=%ECHO_DIR%\monitor\grafana-provisioning&& set GF_PATHS_DATA=%ECHO_DIR%\monitor\grafana-data&& set GF_PATHS_LOGS=%ECHO_DIR%\monitor\grafana-logs&& set GF_AUTH_ANONYMOUS_ENABLED=true&& set GF_AUTH_ANONYMOUS_ORG_ROLE=Editor&& %GRAFANA_HOME%\bin\grafana-server.exe --homepath=%GRAFANA_HOME%"
+    if not exist "%ECHO_DIR%\monitor\grafana-data\plugins" mkdir "%ECHO_DIR%\monitor\grafana-data\plugins"
+    start "Grafana" cmd /k "chcp 65001 >nul & set GF_PATHS_PROVISIONING=%ECHO_DIR%\monitor\grafana-provisioning&& set GF_PATHS_DATA=%ECHO_DIR%\monitor\grafana-data&& set GF_PATHS_LOGS=%ECHO_DIR%\monitor\grafana-logs&& set GF_PATHS_PLUGINS=%ECHO_DIR%\monitor\grafana-data\plugins&& set GF_AUTH_ANONYMOUS_ENABLED=true&& set GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer&& %GRAFANA_HOME%\bin\grafana-server.exe --homepath=%GRAFANA_HOME%"
     echo      Grafana 启动命令已发出
 ) else (
     echo      [警告] 未找到 grafana-server.exe: %GRAFANA_HOME%

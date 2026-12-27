@@ -4,8 +4,11 @@ import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.echo.entity.Seat;
 import com.echo.monitor.OrderMetricsService;
 import com.echo.service.ISeatService;
-import com.echo.utils.RedisConstants;
+import com.echo.utils.DistributedLockUtils;
+import com.echo.utils.SeatLockUtils;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -35,6 +38,10 @@ public class SeatCleanupScheduler {
     @Resource
     private OrderMetricsService orderMetricsService;
 
+    /** Redisson客户端(调度器互斥锁) */
+    @Resource
+    private RedissonClient redissonClient;
+
     /** 定时任务执行间隔(毫秒) - 每2分钟 */
     private static final long SCHEDULE_INTERVAL_MS = 120000L;
 
@@ -50,17 +57,15 @@ public class SeatCleanupScheduler {
     /** 分布式锁Key(防止多实例并发) */
     private static final String SCHEDULER_LOCK_KEY = "seat:cleanup:scheduler:lock";
 
-    /** 分布式锁超时时间(秒) - 大于执行间隔，防止死锁 */
-    private static final long LOCK_TIMEOUT_SECONDS = 150L;
-
     /** 清理过期的锁定座位(定时任务入口) */
     @Scheduled(fixedRate = SCHEDULE_INTERVAL_MS)
     public void cleanupExpiredLockedSeats() {
         long startTime = System.currentTimeMillis();
         CleanupStatistics stats = new CleanupStatistics();
+        RLock lock = DistributedLockUtils.tryLock(redissonClient, SCHEDULER_LOCK_KEY);
 
         try {
-            if (!acquireSchedulerLock()) {
+            if (lock == null) {
                 log.debug("[座位清理] 未获取到分布式锁，跳过本轮");
                 return;
             }
@@ -81,38 +86,8 @@ public class SeatCleanupScheduler {
         } catch (Exception e) {
             log.error("[座位清理] 调度任务执行异常", e);
         } finally {
-            releaseSchedulerLock();
+            DistributedLockUtils.unlock(lock);
             recordMetricsAndLog(stats, startTime);
-        }
-    }
-
-    /**
-     * 获取调度器分布式锁
-     *
-     * @return 是否成功获取锁
-     */
-    private boolean acquireSchedulerLock() {
-        try {
-            Boolean lockAcquired = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(SCHEDULER_LOCK_KEY,
-                            String.valueOf(System.currentTimeMillis()),
-                            LOCK_TIMEOUT_SECONDS,
-                            TimeUnit.SECONDS);
-
-            return Boolean.TRUE.equals(lockAcquired);
-        } catch (Exception e) {
-            log.warn("[座位清理] 获取分布式锁异常，继续执行 - error:{}", e.getMessage());
-            return true;
-        }
-    }
-
-    /**
-     * 释放调度器分布式锁
-     */
-    private void releaseSchedulerLock() {
-        try {
-            stringRedisTemplate.delete(SCHEDULER_LOCK_KEY);
-        } catch (Exception ignored) {
         }
     }
 
@@ -157,7 +132,7 @@ public class SeatCleanupScheduler {
      * @return Redis锁Key
      */
     private String buildLockKey(Seat seat) {
-        return RedisConstants.LOCK_SEAT_KEY + seat.getTicketId() + ":" + seat.getId();
+        return SeatLockUtils.buildKey(seat.getTicketId(), seat.getId());
     }
 
     /**

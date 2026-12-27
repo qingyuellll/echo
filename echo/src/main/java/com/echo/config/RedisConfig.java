@@ -117,9 +117,9 @@ public class RedisConfig {
     }
 
     /**
-     * 字符串锁专用释放脚本（GET+DEL，与 setIfAbsent 加锁配对）。
-     * 注意：unlock.lua 是哈希结构可重入锁脚本，对 string 键执行会抛 WRONGTYPE，
-     * 字符串锁（如 SeatServiceImpl.lockSeat 的座位锁）必须使用本脚本。
+     * 字符串锁专用释放脚本（GET+DEL，按调用方传入的持有者标识比对）。
+     * unlock.lua 是哈希结构可重入锁脚本，作用于 string 键会抛 WRONGTYPE；
+     * 采用字符串值加锁的路径（座位锁、定时任务锁）使用本脚本释放。
      */
     @Bean
     public DefaultRedisScript<Long> unlockSimpleScript() {

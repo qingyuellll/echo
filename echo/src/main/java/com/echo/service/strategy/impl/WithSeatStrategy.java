@@ -10,8 +10,8 @@ import com.echo.exception.BusinessException;
 import com.echo.service.ISeatService;
 import com.echo.service.strategy.SeatStrategy;
 import com.echo.utils.OrderUtils;
-import com.echo.utils.RedisConstants;
 import com.echo.utils.RedisWorker;
+import com.echo.utils.SeatLockUtils;
 import com.echo.utils.UserHolder;
 import com.echo.dto.UserDTO;
 import lombok.extern.slf4j.Slf4j;
@@ -81,11 +81,9 @@ public class WithSeatStrategy implements SeatStrategy {
         if (currentUser == null) {
             return SeatValidationResult.error("用户未登录，请先登录");
         }
-        String currentUserId = currentUser.getId().toString();
-
         for (Long seatId : seatIds) {
             // 第1步：Redis 先查（快），锁不在直接拒，省一次 MySQL 查询
-            String lockKey = RedisConstants.LOCK_SEAT_KEY + ticketId + ":" + seatId;
+            String lockKey = SeatLockUtils.buildKey(ticketId, seatId);
             String lockHolder = stringRedisTemplate.opsForValue().get(lockKey);
 
             if (lockHolder == null) {
@@ -93,8 +91,8 @@ public class WithSeatStrategy implements SeatStrategy {
                 return SeatValidationResult.error("座位锁定已过期，请重新选座 (seatId:" + seatId + ")");
             }
 
-            if (!currentUserId.equals(lockHolder)) {
-                // 锁存在，但不是当前用户的——说明另一个人锁了这个座位
+            if (!SeatLockUtils.isHeldByUser(lockHolder, currentUser.getId())) {
+                // 锁归属其他用户——说明另一个人锁了这个座位
                 return SeatValidationResult.error("座位已被他人锁定，请重新选择 (seatId:" + seatId + ")");
             }
 
@@ -144,8 +142,7 @@ public class WithSeatStrategy implements SeatStrategy {
                         .update();
 
                 if (updated) {
-                    String lockKey = RedisConstants.LOCK_SEAT_KEY + order.getTicketId() + ":" + seatId;
-                    stringRedisTemplate.delete(lockKey);
+                    seatService.releaseSeatLockIfOwned(order.getTicketId(), seatId, order.getUserId());
                     successCount++;
                     log.debug("[有座票锁定] seatId:{}", seatId);
                 } else {
@@ -202,8 +199,7 @@ public class WithSeatStrategy implements SeatStrategy {
                         .update();
 
                 if (updated) {
-                    String lockKey = RedisConstants.LOCK_SEAT_KEY + order.getTicketId() + ":" + seat.getId();
-                    stringRedisTemplate.delete(lockKey);
+                    seatService.releaseSeatLockIfOwned(order.getTicketId(), seat.getId(), order.getUserId());
                     releasedCount++;
                     log.debug("[有座票释放] seatId:{}", seat.getId());
                 }
@@ -255,7 +251,7 @@ public class WithSeatStrategy implements SeatStrategy {
                 long realOrderId = redisWorker.nextId("order");
 
                 // Step2: 锁座钉死（从预占状态1 → 已售状态2）
-                lockSeatFinally(seatId, realOrderId, preOrder.getTicketId(), preOrder.getTempId());
+                lockSeatFinally(seatId, realOrderId, preOrder.getTicketId(), preOrder.getTempId(), preOrder.getUserId());
 
                 // Step3: 构建子订单
                 TicketOrder subOrder = new TicketOrder();
@@ -317,8 +313,9 @@ public class WithSeatStrategy implements SeatStrategy {
      * @param orderId   真正订单号（雪花算法）
      * @param ticketId  票种ID
      * @param tempId    预订单临时ID
+     * @param userId    座位归属用户ID
      */
-    private void lockSeatFinally(Long seatId, Long orderId, Long ticketId, String tempId) {
+    private void lockSeatFinally(Long seatId, Long orderId, Long ticketId, String tempId, Long userId) {
         log.debug("[锁座钉死] 开始 - seatId:{}, orderId:{}, tempId:{}", seatId, orderId, tempId);
 
         boolean updated = seatService.update()
@@ -347,8 +344,7 @@ public class WithSeatStrategy implements SeatStrategy {
             throw BusinessException.ofUserFriendly(AppMessages.format(AppMessages.SEAT_OPTIMISTIC_LOCK_FAIL_WITH_ID + " (" + reason + ")", seatId));
         }
 
-        String lockKey = RedisConstants.LOCK_SEAT_KEY + ticketId + ":" + seatId;
-        stringRedisTemplate.delete(lockKey);
+        seatService.releaseSeatLockIfOwned(ticketId, seatId, userId);
 
         log.debug("[锁座钉死] 成功 - seatId:{}, orderId:{}", seatId, orderId);
     }

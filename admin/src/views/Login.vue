@@ -10,12 +10,12 @@ import {
   checkSqlInjection,
   detectXssAttack,
   throttle
-} from '../../../shared/utils/security.js'
+} from 'shared/utils/security.js'
 import {
   generateSecureRandom,
   secureStoreToken,
   createSignature
-} from '../../../shared/utils/crypto.js'
+} from 'shared/utils/crypto.js'
 
 const router = useRouter()
 const phone = ref('')

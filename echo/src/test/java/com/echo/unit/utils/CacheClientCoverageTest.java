@@ -8,6 +8,8 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
@@ -30,12 +32,21 @@ public class CacheClientCoverageTest {
     @Mock
     private ValueOperations<String, String> valueOperations;
 
+    @Mock
+    private RedissonClient redissonClient;
+
+    @Mock
+    private RLock rLock;
+
     private CacheClient cacheClient;
 
     @BeforeEach
-    void setUp() {
-        cacheClient = new CacheClient(stringRedisTemplate);
+    void setUp() throws InterruptedException {
+        cacheClient = new CacheClient(stringRedisTemplate, redissonClient);
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
+        when(redissonClient.getLock(anyString())).thenReturn(rLock);
+        when(rLock.tryLock(anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(rLock.isHeldByCurrentThread()).thenReturn(true);
     }
 
     // ========================================================================

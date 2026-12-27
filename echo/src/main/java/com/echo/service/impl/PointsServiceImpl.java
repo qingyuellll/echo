@@ -14,8 +14,11 @@ import com.echo.mapper.PointsRecordMapper;
 import com.echo.mapper.CouponMapper;
 import com.echo.service.IPointsService;
 import com.echo.service.IUserInfoService;
+import com.echo.utils.DistributedLockUtils;
 import com.echo.utils.UserHolder;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -48,6 +51,9 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
 
     @Resource
     private StringRedisTemplate stringRedisTemplate;
+
+    @Resource
+    private RedissonClient redissonClient;
 
     @Resource
     private IUserInfoService userInfoService;
@@ -108,11 +114,10 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
         String countKey = String.format("%s%d:%s", POINTS_LOTTERY_KEY, user.getId(),
                 LocalDateTime.now().format(DATE_FORMAT));
 
-        try {
-            Boolean locked = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(lockKey, "1", Duration.ofSeconds(10));
+        RLock lock = DistributedLockUtils.tryLock(redissonClient, lockKey);
 
-            if (Boolean.FALSE.equals(locked)) {
+        try {
+            if (lock == null) {
                 return Result.fail(AppMessages.OPERATION_TOO_FREQUENT);
             }
 
@@ -177,11 +182,7 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
             log.error("[抽奖] 失败，userId:{}, error:{}", user.getId(), e.getMessage(), e);
             return Result.fail(AppMessages.POINTS_LOTTERY_FAIL);
         } finally {
-            try {
-                stringRedisTemplate.delete(lockKey);
-            } catch (Exception e) {
-                log.warn("[抽奖] 释放锁失败，key:{}", lockKey);
-            }
+            DistributedLockUtils.unlockAfterTransaction(lock);
         }
     }
 
@@ -200,11 +201,10 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
         String countKey = String.format("points:coupon:%d:%s", user.getId(),
                 LocalDateTime.now().format(DATE_FORMAT));
 
-        try {
-            Boolean locked = stringRedisTemplate.opsForValue()
-                    .setIfAbsent(lockKey, "1", Duration.ofSeconds(10));
+        RLock lock = DistributedLockUtils.tryLock(redissonClient, lockKey);
 
-            if (Boolean.FALSE.equals(locked)) {
+        try {
+            if (lock == null) {
                 return Result.fail(AppMessages.OPERATION_TOO_FREQUENT);
             }
 
@@ -282,11 +282,7 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
             log.error("[兑换优惠券] 失败，userId:{}, error:{}", user.getId(), e.getMessage(), e);
             return Result.fail("兑换失败，请稍后重试");
         } finally {
-            try {
-                stringRedisTemplate.delete(lockKey);
-            } catch (Exception e) {
-                log.warn("[兑换优惠券] 释放锁失败，key:{}", lockKey);
-            }
+            DistributedLockUtils.unlockAfterTransaction(lock);
         }
     }
 

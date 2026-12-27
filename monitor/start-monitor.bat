@@ -33,13 +33,15 @@ if !errorlevel!==0 (
     echo [start] Grafana     -^>  http://localhost:3000
     set "GF_PATHS_DATA=%MON%\grafana-data"
     set "GF_PATHS_LOGS=%MON%\grafana-logs"
+    if not exist "%MON%\grafana-data\plugins" mkdir "%MON%\grafana-data\plugins"
+    set "GF_PATHS_PLUGINS=%MON%\grafana-data\plugins"
     set "GF_PATHS_PROVISIONING=%MON%\grafana-provisioning"
     set "GF_SERVER_HTTP_PORT=3000"
     set "GF_AUTH_ANONYMOUS_ENABLED=true"
-    set "GF_AUTH_ANONYMOUS_ORG_ROLE=Editor"
+    set "GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer"
     set "GF_SECURITY_ADMIN_USER=admin"
     set "GF_SECURITY_ADMIN_PASSWORD=admin"
-    start "Echo-Grafana" /min "%MON%\grafana-dist\grafana-v11.1.0\bin\grafana.exe" --homepath "%MON%\grafana-dist\grafana-v11.1.0"
+    start "Echo-Grafana" /min "%MON%\grafana-dist\grafana-11.6.16\bin\grafana-server.exe" --homepath "%MON%\grafana-dist\grafana-11.6.16"
 )
 
 echo.

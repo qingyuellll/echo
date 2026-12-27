@@ -1,9 +1,12 @@
 package com.echo.unit.service.core.order;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.echo.entity.PreOrder;
 import com.echo.service.IPreOrderService;
 import com.echo.service.impl.PreOrderServiceImpl;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -28,6 +31,16 @@ class PreOrderServiceTest {
 
     @InjectMocks
     private PreOrderServiceImpl preOrderService;
+
+    /**
+     * ServiceImpl 的 removeById 依赖 MyBatis-Plus 表元数据；
+     * 脱离 Spring 容器时需要显式为实体注册 TableInfo。
+     */
+    @BeforeAll
+    static void initTableInfo() {
+        TableInfoHelper.initTableInfo(
+                new MapperBuilderAssistant(new MybatisConfiguration(), ""), PreOrder.class);
+    }
 
     private PreOrder createTestPreOrder() {
         PreOrder preOrder = new PreOrder();
