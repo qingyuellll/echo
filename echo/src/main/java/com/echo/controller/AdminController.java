@@ -70,6 +70,12 @@ public class AdminController {
         return adminService.sendCode(phone);
     }
 
+    @Operation(summary = "获取登录图形验证码", description = "返回 captchaId 与 SVG 图片，答案存 Redis 120 秒，登录时由服务端一次性核销")
+    @GetMapping("/captcha")
+    public Result<?> captcha() {
+        return adminService.createCaptcha();
+    }
+
     @Operation(summary = "管理员登录", description = "支持密码登录或验证码登录")
     @PostMapping("/login")
     public Result<?> login(@RequestBody AdminLoginDTO loginForm) {
@@ -672,7 +678,7 @@ public class AdminController {
     @Operation(summary = "清除所有演出缓存", description = "强制清除Redis中的所有演出缓存，使前端获取最新数据。仅管理员可操作。")
     @PostMapping("/cache/clear-shows")
     public Result<?> clearAllShowCaches() {
-        Set<String> keys = stringRedisTemplate.keys(RedisConstants.CACHE_SHOW_KEY + "*");
+        Set<String> keys = com.echo.utils.RedisScanUtils.scan(stringRedisTemplate, RedisConstants.CACHE_SHOW_KEY + "*");
         if (!keys.isEmpty()) {
             long deleted = stringRedisTemplate.delete(keys);
             log.info("[清除缓存] 已删除 {} 个演出缓存", deleted);

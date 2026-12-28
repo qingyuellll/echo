@@ -145,5 +145,9 @@ monitor/grafana-data/
 monitor/grafana-logs/
 monitor/*.log
 monitor/grafana-download/
+
+# ===== 压测工具与本地 nginx 运行包（体积大，保留在本地不入库） =====
+jmeter/
+nginx-1.18.0/
 # 本地压测账号表（含手机号，不入库）
 jmeter/users*.csv

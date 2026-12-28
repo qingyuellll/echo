@@ -483,7 +483,8 @@ public class Ticket implements Serializable {
     /**
      * 剩余库存（运行时计算）
      * <p>
-     * 计算方式：remainingStock = MAX(0, stock - soldCount)
+     * 计算方式：remainingStock = MAX(0, stock)。tb_ticket.stock 本身就是当前剩余库存
+     * （下单预扣、取消/退款回补），soldCount 仅用于展示已成交数量。
      * <p>
      * 注意：
      * - 仅对普通票 (type=0) 有效

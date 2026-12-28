@@ -179,7 +179,7 @@ onMounted(async () => {
           </div>
 
           <label class="guide-consent"><input v-model="onlyScore" type="checkbox" />仅发布评分，不填写文字评测</label>
-          <ReviewDraftAssistant v-if="!onlyScore" :show-id="showId || ''" :score="score" :disabled="submitting || !!reviewContext?.existingReviewId" @apply="applyDraft" />
+          <ReviewDraftAssistant v-if="!onlyScore" :showId="showId || ''" :score="score" :disabled="submitting || !!reviewContext?.existingReviewId" @apply="applyDraft" />
           <div v-if="!onlyScore" class="publish-field">
             <label class="publish-label">标题 *</label>
             <input

@@ -13,6 +13,11 @@ public interface IPointsService extends IService<PointsRecord> {
 
     Result<?> addPoints(Long userId, Integer points, Integer type, String description, Long relatedId);
 
+    /**
+     * 扣回积分（余额不足时按实际可扣金额扣到 0 为止），流水记录实际扣回数量
+     */
+    Result<?> deductPoints(Long userId, Integer points, Integer type, String description, Long relatedId);
+
     Result<?> exchangeCoupon();
 
     Result<?> lottery();

@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static com.echo.utils.BusinessConstants.POINTS_COMMENT;
+import static com.echo.utils.BusinessConstants.POINTS_COMMENT_REWARD;
 import static com.echo.utils.RedisConstants.COMMENT_RATE_LIMIT_KEY;
 import static com.echo.utils.RedisConstants.COMMENT_RATE_LIMIT_TTL;
 
@@ -54,8 +55,6 @@ public class ShowReviewCommentsServiceImpl extends ServiceImpl<ShowReviewComment
     private static final Long CACHE_COMMENT_TTL = 30L;
     private static final Long CACHE_COMMENT_RANDOM_TTL = 10L;
     private static final int MAX_CONTENT_LENGTH = 1000;
-    /** 评论缓存最大页数（与 SystemConstants.MAX_PAGE_SIZE 保持一致） */
-    private static final int MAX_CACHE_PAGE = 200;
 
     /**
      * 查询评测评论列表（含Redis缓存+空值缓存防穿透）
@@ -92,17 +91,19 @@ public class ShowReviewCommentsServiceImpl extends ServiceImpl<ShowReviewComment
                 return Result.ok(cached);
             }
 
-            // 2. 缓存未命中，查DB
+            // 2. 缓存未命中，查DB：只对一级评论分页，再一次性加载本页一级评论下的全部回复。
+            // 旧实现把一级与子评论混在一页里再嵌套，回复可能被分到其他页，父评论不在本页时回复被丢弃
             log.debug("[查询评论] 缓存未命中，回源DB，reviewId:{}, current:{}", reviewId, current);
             Page<ShowReviewComments> page = query()
                     .eq("review_id", reviewId)
+                    .and(w -> w.isNull("parent_id").or().eq("parent_id", 0))
                     .orderByDesc("create_time")
                     .page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
 
-            List<ShowReviewComments> allRecords = page.getRecords();
+            List<ShowReviewComments> parentRecords = page.getRecords();
 
             // 2.1 构建嵌套评论结构（一级评论 + 子评论列表）
-            List<ShowReviewComments> records = buildNestedComments(allRecords);
+            List<ShowReviewComments> records = buildNestedComments(parentRecords, loadReplies(reviewId, parentRecords));
 
             // 2.5 收集所有评论ID（一级评论 + 所有子评论），批量填充用户信息
             if (!records.isEmpty()) {
@@ -186,14 +187,16 @@ public class ShowReviewCommentsServiceImpl extends ServiceImpl<ShowReviewComment
 
             // 降级：直接查DB返回（同样需要填充用户信息）
             try {
-                List<ShowReviewComments> fallbackList = list(
+                List<ShowReviewComments> fallbackParents = list(
                     new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ShowReviewComments>()
                         .eq(ShowReviewComments::getReviewId, reviewId)
+                        .and(w -> w.isNull(ShowReviewComments::getParentId).or().eq(ShowReviewComments::getParentId, 0))
                         .orderByDesc(ShowReviewComments::getCreateTime)
                         .last("LIMIT " + SystemConstants.MAX_PAGE_SIZE)
                 );
 
-                List<ShowReviewComments> fallbackRecords = buildNestedComments(fallbackList);
+                List<ShowReviewComments> fallbackRecords = buildNestedComments(
+                        fallbackParents, loadReplies(reviewId, fallbackParents));
 
                 Set<Long> fallbackUserIds = new java.util.HashSet<>();
                 for (ShowReviewComments comment : fallbackRecords) {
@@ -242,41 +245,65 @@ public class ShowReviewCommentsServiceImpl extends ServiceImpl<ShowReviewComment
     }
 
     /**
+     * 加载本页一级评论下的全部子评论（按时间正序）
+     *
+     * @param reviewId 评测ID
+     * @param parents  本页一级评论
+     * @return 子评论列表
+     */
+    private List<ShowReviewComments> loadReplies(Long reviewId, List<ShowReviewComments> parents) {
+        if (parents == null || parents.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Long> parentIds = parents.stream()
+                .map(ShowReviewComments::getId)
+                .filter(java.util.Objects::nonNull)
+                .toList();
+        if (parentIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return lambdaQuery()
+                .eq(ShowReviewComments::getReviewId, reviewId)
+                .in(ShowReviewComments::getParentId, parentIds)
+                .orderByAsc(ShowReviewComments::getCreateTime)
+                .list();
+    }
+
+    /**
      * 构建嵌套评论结构（一级评论 + 子评论列表）
      *
-     * @param allComments 所有评论（含一级和子评论）
+     * @param parents  本页一级评论（保持查询顺序）
+     * @param children 这些一级评论下的全部子评论
      * @return 嵌套结构的评论列表（每条一级评论包含replies子列表）
      */
-    private List<ShowReviewComments> buildNestedComments(List<ShowReviewComments> allComments) {
-        if (allComments == null || allComments.isEmpty()) {
-            return new java.util.ArrayList<>();
+    private List<ShowReviewComments> buildNestedComments(List<ShowReviewComments> parents,
+                                                         List<ShowReviewComments> children) {
+        List<ShowReviewComments> result = new java.util.ArrayList<>();
+        if (parents == null || parents.isEmpty()) {
+            return result;
         }
 
-        // 分离一级评论和子评论
         Map<Long, ShowReviewComments> parentMap = new java.util.LinkedHashMap<>();
-        Map<Long, List<ShowReviewComments>> childrenMap = new java.util.HashMap<>();
+        for (ShowReviewComments parent : parents) {
+            parent.setReplies(new java.util.ArrayList<>());
+            parentMap.put(parent.getId(), parent);
+            result.add(parent);
+        }
 
-        for (ShowReviewComments comment : allComments) {
-            if (comment.getParentId() == null || comment.getParentId() == 0L) {
-                parentMap.put(comment.getId(), comment);
-                comment.setReplies(new java.util.ArrayList<>());  // 初始化空回复列表
-            } else {
-                childrenMap.computeIfAbsent(comment.getParentId(), k -> new java.util.ArrayList<>()).add(comment);
+        if (children != null && !children.isEmpty()) {
+            List<ShowReviewComments> sortedChildren = new java.util.ArrayList<>(children);
+            // 按时间正序排列子评论（最早的在前），创建时间为空时排最后
+            sortedChildren.sort(java.util.Comparator.comparing(ShowReviewComments::getCreateTime,
+                    java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())));
+            for (ShowReviewComments child : sortedChildren) {
+                ShowReviewComments parent = parentMap.get(child.getParentId());
+                if (parent != null) {
+                    parent.getReplies().add(child);
+                }
             }
         }
 
-        // 将子评论挂载到对应的一级评论下
-        for (Map.Entry<Long, List<ShowReviewComments>> entry : childrenMap.entrySet()) {
-            ShowReviewComments parent = parentMap.get(entry.getKey());
-            if (parent != null) {
-                // 按时间正序排列子评论（最早的在前）
-                entry.getValue().sort((a, b) -> a.getCreateTime().compareTo(b.getCreateTime()));
-                parent.setReplies(entry.getValue());
-            }
-        }
-
-        // 返回一级评论列表（保持原查询的倒序）
-        return new java.util.ArrayList<>(parentMap.values());
+        return result;
     }
 
     /**
@@ -321,26 +348,12 @@ public class ShowReviewCommentsServiceImpl extends ServiceImpl<ShowReviewComment
                 return Result.fail(AppMessages.format(AppMessages.REVIEW_COMMENT_CONTENT_TOO_LONG, MAX_CONTENT_LENGTH));
             }
 
-            // 2. 限流检查：每个用户30秒内只能发1条评论
-            String rateLimitKey = COMMENT_RATE_LIMIT_KEY + user.getId();
-            Boolean limited = stringRedisTemplate.opsForValue().setIfAbsent(
-                    rateLimitKey,
-                    "1",
-                    COMMENT_RATE_LIMIT_TTL,
-                    TimeUnit.SECONDS
-            );
-
-            if (Boolean.FALSE.equals(limited)) {
-                log.warn("[发布评论] 触发限流，userId:{}, 限制:{}秒/次", user.getId(), COMMENT_RATE_LIMIT_TTL);
-                return Result.fail(AppMessages.format(AppMessages.REVIEW_COMMENT_TOO_FREQUENT, COMMENT_RATE_LIMIT_TTL));
-            }
-
-            // 3. 设置评论者信息
+            // 2. 设置评论者信息
             comments.setUserId(user.getId());
             comments.setStatus(true);
             comments.setLiked(0);
 
-            // 3.5 校验父评论是否存在（防止孤儿数据）
+            // 2.5 校验父评论是否存在（防止孤儿数据）
             if (comments.getParentId() != null && comments.getParentId() > 0L) {
                 ShowReviewComments parentComment = getById(comments.getParentId());
                 if (parentComment == null) {
@@ -361,12 +374,27 @@ public class ShowReviewCommentsServiceImpl extends ServiceImpl<ShowReviewComment
                 }
             }
 
+            // 3. 限流检查：每个用户30秒内只能发1条评论。
+            // 放在参数校验与父评论校验之后，避免一次非法请求把用户锁在限流窗口里无法立刻重试
+            String rateLimitKey = COMMENT_RATE_LIMIT_KEY + user.getId();
+            Boolean limited = stringRedisTemplate.opsForValue().setIfAbsent(
+                    rateLimitKey,
+                    "1",
+                    COMMENT_RATE_LIMIT_TTL,
+                    TimeUnit.SECONDS
+            );
+
+            if (Boolean.FALSE.equals(limited)) {
+                log.warn("[发布评论] 触发限流，userId:{}, 限制:{}秒/次", user.getId(), COMMENT_RATE_LIMIT_TTL);
+                return Result.fail(AppMessages.format(AppMessages.REVIEW_COMMENT_TOO_FREQUENT, COMMENT_RATE_LIMIT_TTL));
+            }
+
             // 4. 如果是一级评论（parentId=0或null），设置answerId为null
             if (comments.getParentId() == null || comments.getParentId() == 0L) {
                 comments.setAnswerId(null);
             }
 
-            // 4. 保存评论（事务内）
+            // 5. 保存评论（事务内）
             boolean saveSuccess = save(comments);
             if (!saveSuccess) {
                 log.error("[发布评论] 保存失败，userId:{}, reviewId:{}", user.getId(), comments.getReviewId());
@@ -375,9 +403,9 @@ public class ShowReviewCommentsServiceImpl extends ServiceImpl<ShowReviewComment
                         org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR);
             }
 
-            // 5. 积分奖励（事务内，失败则整体回滚）
+            // 6. 积分奖励（事务内）
             try {
-                Result<?> pointsResult = pointsService.addPoints(user.getId(), 2, 1, POINTS_COMMENT, null);
+                Result<?> pointsResult = pointsService.addPoints(user.getId(), POINTS_COMMENT_REWARD, 1, POINTS_COMMENT, null);
                 if (!pointsResult.getSuccess()) {
                     log.warn("[发布评论] 积分奖励可能失败，userId:{}, result:{}", user.getId(), pointsResult.getErrorMsg());
                     // 不抛异常，允许评论发布成功（积分可后续补偿）
@@ -386,11 +414,11 @@ public class ShowReviewCommentsServiceImpl extends ServiceImpl<ShowReviewComment
                 log.warn("[发布评论] 积分奖励异常，不影响评论发布，userId:{}, error:{}", user.getId(), e.getMessage());
             }
 
-            // 6. 清除相关缓存
-            invalidateCommentCache(comments.getReviewId());
+            // 7. 清除相关缓存（事务提交后执行，避免提交前删缓存被并发读回填旧数据）
+            invalidateCommentCacheAfterCommit(comments.getReviewId());
 
-            log.info("[发布评论] 成功，userId:{}, reviewId:{}, commentId:{}, parentId:{}, 获得积分:+2",
-                    user.getId(), comments.getReviewId(), comments.getId(), comments.getParentId());
+            log.info("[发布评论] 成功，userId:{}, reviewId:{}, commentId:{}, parentId:{}, 获得积分:+{}",
+                    user.getId(), comments.getReviewId(), comments.getId(), comments.getParentId(), POINTS_COMMENT_REWARD);
 
             return Result.ok(comments.getId());
         } catch (RuntimeException e) {
@@ -406,15 +434,33 @@ public class ShowReviewCommentsServiceImpl extends ServiceImpl<ShowReviewComment
     }
 
     /**
-     * 清除评论缓存
+     * 事务提交后再清除评论缓存；无事务上下文时立即清除
+     */
+    private void invalidateCommentCacheAfterCommit(Long reviewId) {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            invalidateCommentCache(reviewId);
+                        }
+                    });
+        } else {
+            invalidateCommentCache(reviewId);
+        }
+    }
+
+    /**
+     * 清除评论缓存：SCAN 匹配该评测的全部页码键并批量删除，避免固定的 200 次逐键往返
      */
     private void invalidateCommentCache(Long reviewId) {
         try {
-            // 删除该评测所有可能页码的缓存（上限与 MAX_CACHE_PAGE 保持一致）
-            for (int i = 1; i <= MAX_CACHE_PAGE; i++) {
-                stringRedisTemplate.delete(CACHE_COMMENT_KEY + reviewId + ":" + i);
+            Set<String> keys = com.echo.utils.RedisScanUtils.scan(
+                    stringRedisTemplate, CACHE_COMMENT_KEY + reviewId + ":*");
+            if (!keys.isEmpty()) {
+                stringRedisTemplate.delete(keys);
             }
-            log.debug("[清除缓存] 评论缓存已清除，reviewId:{}", reviewId);
+            log.debug("[清除缓存] 评论缓存已清除，reviewId:{}, 删除键数:{}", reviewId, keys.size());
         } catch (Exception e) {
             log.warn("[清除缓存] 失败，不影响主流程，reviewId:{}, error:{}", reviewId, e.getMessage());
         }

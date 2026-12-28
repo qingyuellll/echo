@@ -89,8 +89,16 @@ public final class RedisConstants {
         public static final long PASSWORD_CODE_TTL = 120L;
         public static final String PASSWORD_CODE_RATE_LIMIT_KEY = "rate:admin:password:code:";
         public static final long PASSWORD_CODE_RATE_LIMIT_TTL = 60L;
+        public static final String PASSWORD_CODE_FAIL_KEY = "admin:password:code:fail:";
+        public static final long PASSWORD_CODE_MAX_FAIL = 5L;
 
         public static final String LOGIN_FAIL_KEY = "admin:login:fail:";
+
+        /** 图形验证码：key = admin:captcha:{captchaId}，value 为小写答案，一次核销即删除 */
+        public static final String CAPTCHA_KEY = "admin:captcha:";
+        public static final long CAPTCHA_TTL = 120L;
+        /** 连续登录失败达到该次数后，登录请求必须携带图形验证码 */
+        public static final long CAPTCHA_REQUIRED_AFTER_FAILURES = 3L;
 
         public static String buildTokenKey(String token) {
             return RedisConstants.key(TOKEN_KEY, token);
@@ -248,7 +256,6 @@ public final class RedisConstants {
     public static class Seckill {
         public static final String STOCK_KEY = "seckill:stock:";
         public static final String ORDER_KEY = "seckill:order:";
-        public static final String PENDING_ORDER_KEY = "pending:seckill:order:";
         public static final String PENDING_PRE_ORDER_KEY = "pending:pre_order:";
 
         // ==================== 排队模式 ====================
@@ -429,7 +436,6 @@ public final class RedisConstants {
 
     @Deprecated public static final String SECKILL_STOCK_KEY = Seckill.STOCK_KEY;
     @Deprecated public static final String SECKILL_ORDER_KEY = Seckill.ORDER_KEY;
-    @Deprecated public static final String PENDING_SECKILL_ORDER = Seckill.PENDING_ORDER_KEY;
     @Deprecated public static final String PENDING_PRE_ORDER = Seckill.PENDING_PRE_ORDER_KEY;
 
     @Deprecated public static final String FOLLOW_KEY = Follows.KEY;

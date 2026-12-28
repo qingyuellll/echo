@@ -9,7 +9,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import javax.annotation.PostConstruct;
 import java.util.*;
 
 /** Durable optional review details; evidence always comes from owned Echo orders. */
@@ -26,15 +25,8 @@ public class GuideReviewInsightsService {
         this.jdbc=jdbc;this.mapper=mapper;this.reviews=reviews;this.orders=orders;this.shows=shows;
     }
 
-    @PostConstruct public void initialize() {
-        jdbc.execute("""
-            CREATE TABLE IF NOT EXISTS tb_guide_review_detail (
-              review_id BIGINT NOT NULL PRIMARY KEY, show_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
-              order_id BIGINT NULL, dimensions TEXT NOT NULL, seat_area VARCHAR(255) NOT NULL DEFAULT '',
-              created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX idx_guide_review_show(show_id)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            """);
-    }
+    // 表结构由 deploy/mysql-init/01-schema.sql 与 deploy/migrations/20261228_guide_review_detail.sql 维护，
+    // 应用启动不再执行 DDL（运行账号无需建表权限）
 
     @Transactional public Result<?> publish(GuideReviewDTO input) {
         Long userId=UserHolder.getUser().getId();

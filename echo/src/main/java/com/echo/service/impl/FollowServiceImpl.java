@@ -150,6 +150,16 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, Follow> impleme
 
     private void persistFollowAsync(Long userId, Long followUserId, boolean isFollow) {
         try {
+            Boolean currentDesired = stringRedisTemplate.opsForSet().isMember(FOLLOW_KEY + userId, followUserId.toString());
+            if (currentDesired != null && currentDesired != isFollow) {
+                log.info("[关注持久化] Redis中已是更新后的相反状态，跳过过期异步任务 - userId:{}, followUserId:{}, stale:{}",
+                        userId, followUserId, isFollow);
+                return;
+            }
+        } catch (Exception checkEx) {
+            log.debug("[关注持久化] 读取Redis最新状态失败，按原任务状态继续: {}", checkEx.getMessage());
+        }
+        try {
             FollowServiceImpl self = applicationContext.getBean(FollowServiceImpl.class);
             self.persistFollowToDB(userId, followUserId, isFollow);
         } catch (Exception e) {
@@ -168,6 +178,11 @@ public class FollowServiceImpl extends ServiceImpl<FollowMapper, Follow> impleme
         try {
             String followKey = FOLLOW_KEY + userId;
             String fansKey = FOLLOW_FANS_KEY + followUserId;
+            Boolean currentNow = stringRedisTemplate.opsForSet().isMember(followKey, followUserId.toString());
+            if (currentNow != null && currentNow != isFollow) {
+                log.warn("[关注回滚] Redis已被后续操作更新，放弃旧任务补偿回滚 - userId:{}, followUserId:{}", userId, followUserId);
+                return;
+            }
             if (isFollow) {
                 stringRedisTemplate.opsForSet().remove(followKey, followUserId.toString());
                 stringRedisTemplate.opsForSet().remove(fansKey, userId.toString());

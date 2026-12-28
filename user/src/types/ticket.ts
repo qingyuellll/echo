@@ -16,7 +16,7 @@ export interface Ticket {
   stock: number               // 剩余可卖库存（动态变化）
   totalStock?: number         // 总库存（固定不变）
   soldCount?: number          // 已售数量（运行时计算）
-  remainingStock?: number     // 剩余库存（运行时计算：totalStock - soldCount）
+  remainingStock?: number     // 剩余库存（运行时计算，等于 stock）
   locked: number              // 锁定库存（秒杀预占数量）
   isSeckill: boolean          // 是否秒杀票（运行时计算：type === 1）
 

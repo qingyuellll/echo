@@ -308,6 +308,8 @@ CREATE TABLE `tb_ticket_order` (
   `quantity` int unsigned DEFAULT '1' COMMENT '购票数量',
   `use_points` int unsigned DEFAULT '0' COMMENT '使用积分数量',
   `points_discount` int unsigned DEFAULT '0' COMMENT '积分抵扣金额（分）',
+  `pay_value` bigint unsigned NOT NULL DEFAULT '0' COMMENT '成交单价快照（分），下单时冻结',
+  `actual_value` bigint unsigned NOT NULL DEFAULT '0' COMMENT '原价单价快照（分），下单时冻结',
   `pay_type` tinyint DEFAULT '1' COMMENT '支付方式：1=模拟支付',
   `status` tinyint DEFAULT '0' COMMENT '订单状态：0=预占, 2=已支付, 3=已核销, 4=已取消, 5=已退款, 6=申请退款中, 7=已拒绝',
   `verification_code` varchar(8) COLLATE utf8mb4_general_ci DEFAULT NULL COMMENT '核销码(8位大写字母数字)',
@@ -361,6 +363,19 @@ CREATE TABLE `tb_user_info` (
   `credit_score` int unsigned DEFAULT '100' COMMENT '信用分',
   `credit_penalty_end_time` datetime DEFAULT NULL COMMENT '信誉分惩罚结束时间（低于60分时设置为当前时间+24小时）',
   PRIMARY KEY (`user_id`) USING BTREE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci ROW_FORMAT=COMPACT;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+CREATE TABLE `tb_guide_review_detail` (
+  `review_id` bigint NOT NULL COMMENT '评测ID（tb_show_review.id）',
+  `show_id` bigint NOT NULL COMMENT '演出ID',
+  `user_id` bigint NOT NULL COMMENT '评测用户ID',
+  `order_id` bigint DEFAULT NULL COMMENT '证明购票的订单ID',
+  `dimensions` text NOT NULL COMMENT '分项评分JSON（story/performance/sound/view/value）',
+  `seat_area` varchar(255) NOT NULL DEFAULT '' COMMENT '座位区域',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  PRIMARY KEY (`review_id`),
+  KEY `idx_guide_review_show` (`show_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci ROW_FORMAT=COMPACT;
 /*!40101 SET character_set_client = @saved_cs_client */;
 

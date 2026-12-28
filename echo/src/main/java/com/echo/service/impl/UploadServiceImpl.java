@@ -124,12 +124,19 @@ public class UploadServiceImpl implements IUploadService {
                 return Result.fail(AppMessages.UPLOAD_FILENAME_INVALID);
             }
 
+            // 6. 文件魔数校验（防止伪装扩展名/Content-Type 的非图片文件）
+            if (!isValidImageMagic(image)) {
+                log.warn("[上传失败] 文件内容不是合法图片，filename:{}, contentType:{}", originalFilename, contentType);
+                return Result.fail(AppMessages.UPLOAD_FILE_FORMAT_INVALID);
+            }
+
             // ==================== 安全校验结束，开始保存文件 ====================
 
             String fileName = createNewFileName(originalFilename);
             image.transferTo(new File(imageRoot, fileName));
 
-            log.info("[上传成功] 文件已保存，userId:未知, fileName:{}, 大小:{}bytes, 类型:{}",
+            log.info("[上传成功] 文件已保存，userId:{}, fileName:{}, 大小:{}bytes, 类型:{}",
+                    userId,
                     fileName,
                     image.getSize(),
                     contentType);
@@ -214,7 +221,13 @@ public class UploadServiceImpl implements IUploadService {
                 return Result.fail(AppMessages.UPLOAD_FILENAME_INVALID);
             }
 
-            // 6-8. 生成唯一文件名并保存到avatars目录
+            // 6. 文件魔数校验（防止伪装扩展名/Content-Type 的非图片文件）
+            if (!isValidImageMagic(avatarFile)) {
+                log.warn("[头像上传失败] 文件内容不是合法图片，filename:{}, contentType:{}", originalFilename, contentType);
+                return Result.fail(AppMessages.UPLOAD_FILE_FORMAT_INVALID);
+            }
+
+            // 7. 生成唯一文件名并保存到avatars目录
             String suffix = StrUtil.subAfter(originalFilename, ".", true);
             String name = UUID.randomUUID().toString().substring(0, 8); // 简短UUID
 
@@ -247,75 +260,29 @@ public class UploadServiceImpl implements IUploadService {
     }
 
     /**
-     * 删除博客图片（含路径遍历攻击防护）
-     * <p>
-     * 安全检查：
-     *  防止目录遍历攻击（校验 ../ ..\\ 等恶意路径）
-     *  防止删除目录（校验是否为目录）
-     *  防止删除系统关键文件（限制在uploads目录内）
-     *
-     * @param filename 要删除的文件名
-     * @return 操作结果
+     * 读取文件头前 12 字节校验图片魔数：JPEG(FF D8 FF)、PNG(89 50 4E 47)、GIF(GIF8)、WEBP(RIFF....WEBP)
      */
-    @Override
-    public Result<?> deleteBlogImg(String filename) {
-        try {
-            // 参数校验
-            if (filename == null || filename.trim().isEmpty()) {
-                log.warn("[删除失败] 文件名为空");
-                return Result.fail(AppMessages.UPLOAD_FILENAME_CANNOT_EMPTY);
+    private boolean isValidImageMagic(MultipartFile file) {
+        try (java.io.InputStream in = file.getInputStream()) {
+            byte[] header = in.readNBytes(12);
+            if (header.length < 4) {
+                return false;
             }
-
-            log.debug("[删除文件] 请求删除文件，filename:{}", filename);
-
-            // 路径遍历攻击防护
-            if (containsPathTraversal(filename)) {
-                log.warn("[删除失败] 检测到路径遍历攻击尝试，filename:{}", filename);
-                return Result.fail(AppMessages.UPLOAD_FILENAME_INVALID);
+            if ((header[0] & 0xFF) == 0xFF && (header[1] & 0xFF) == 0xD8 && (header[2] & 0xFF) == 0xFF) {
+                return true; // JPEG
             }
-
-            File file = new File(imageRoot, filename);
-
-            // 安全检查：确保文件在上传目录内（防止删除系统文件）
-            try {
-                String canonicalPath = file.getCanonicalPath();
-                String baseCanonicalPath = new File(imageRoot).getCanonicalPath();
-
-                if (!canonicalPath.startsWith(baseCanonicalPath)) {
-                    log.error("[删除失败] 尝试删除上传目录外的文件，filename:{}, canonicalPath:{}, basePath:{}",
-                            filename, canonicalPath, baseCanonicalPath);
-                    return Result.fail(AppMessages.UPLOAD_PATH_INVALID);
-                }
-            } catch (IOException e) {
-                log.error("[删除失败] 路径解析异常，filename:{}", filename, e);
-                return Result.fail(AppMessages.UPLOAD_PATH_PARSE_FAIL);
+            if ((header[0] & 0xFF) == 0x89 && header[1] == 'P' && header[2] == 'N' && header[3] == 'G') {
+                return true; // PNG
             }
-
-            // 检查是否为目录
-            if (file.isDirectory()) {
-                log.warn("[删除失败] 文件名指向目录，拒绝删除，filename:{}", filename);
-                return Result.fail(AppMessages.INVALID_FILENAME);
+            if (header[0] == 'G' && header[1] == 'I' && header[2] == 'F' && header[3] == '8') {
+                return true; // GIF
             }
-
-            // 检查文件是否存在
-            if (!file.exists()) {
-                log.warn("[删除失败] 文件不存在，filename:{}", filename);
-                return Result.fail(AppMessages.UPLOAD_FILE_NOT_EXIST);
-            }
-
-            // 执行删除
-            boolean deleted = FileUtil.del(file);
-            if (!deleted) {
-                log.error("[删除失败] 文件删除操作返回false，filename:{}", filename);
-                return Result.fail(AppMessages.UPLOAD_FILE_DELETE_FAIL);
-            }
-
-            log.info("[删除成功] 文件已删除，filename:{}", filename);
-            return Result.ok();
-
+            return header.length >= 12
+                    && header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F'
+                    && header[8] == 'W' && header[9] == 'E' && header[10] == 'B' && header[11] == 'P';
         } catch (Exception e) {
-            log.error("[删除失败] 删除文件异常，filename:{}, error:{}", filename, e.getMessage(), e);
-            return Result.fail(AppMessages.UPLOAD_DELETE_FILE_FAIL_PREFIX + e.getMessage());
+            log.warn("[上传校验] 读取文件头失败，error:{}", e.getMessage());
+            return false;
         }
     }
 

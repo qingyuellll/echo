@@ -22,6 +22,9 @@ import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import javax.annotation.Resource;
 import java.time.Duration;
@@ -104,6 +107,61 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
 
     @Override
     @Transactional(rollbackFor = Exception.class)
+    public Result<?> deductPoints(Long userId, Integer points, Integer type, String description, Long relatedId) {
+        if (userId == null || points == null || points <= 0) {
+            return Result.fail(AppMessages.PARAM_ERROR);
+        }
+        try {
+            // 行锁读取当前余额，按实际可扣金额落账，流水与余额变动严格一致
+            UserInfo userInfo = userInfoService.lambdaQuery()
+                    .eq(UserInfo::getUserId, userId)
+                    .last("FOR UPDATE")
+                    .one();
+            if (userInfo == null) {
+                log.warn("[积分] 扣回时用户信息不存在，跳过扣减，userId:{}", userId);
+                return Result.ok();
+            }
+            int balance = userInfo.getCredits() != null ? Math.max(userInfo.getCredits(), 0) : 0;
+            int actualDeduct = Math.min(points, balance);
+            if (actualDeduct <= 0) {
+                log.info("[积分] 用户{}余额为0，本次无可扣回积分，原因:{}", userId, description);
+                return Result.ok();
+            }
+
+            boolean updated = userInfoService.update()
+                    .eq("user_id", userId)
+                    .setSql("credits = GREATEST(IFNULL(credits, 0) - " + actualDeduct + ", 0)")
+                    .set("update_time", LocalDateTime.now())
+                    .update();
+            if (!updated) {
+                throw new com.echo.exception.BusinessException(
+                        AppMessages.POINTS_ADD_FAIL,
+                        org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR);
+            }
+
+            PointsRecord record = new PointsRecord();
+            record.setUserId(userId);
+            record.setPoints(-actualDeduct);
+            record.setType(type != null ? type : 2);
+            record.setDescription(description);
+            record.setRelatedId(relatedId);
+            record.setCreateTime(LocalDateTime.now());
+            save(record);
+
+            invalidatePointsCache(userId);
+            log.info("[积分] 用户{}积分扣回: -{}（申请扣回{}），原因:{}", userId, actualDeduct, points, description);
+            return Result.ok();
+        } catch (Exception e) {
+            log.error("[积分] 扣回失败，userId:{}, error:{}", userId, e.getMessage(), e);
+            throw new com.echo.exception.BusinessException(
+                    AppMessages.POINTS_ADD_FAIL,
+                    org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR,
+                    e);
+        }
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
     public Result<?> lottery() {
         UserDTO user = UserHolder.getUser();
         if (user == null) {
@@ -153,12 +211,18 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
             savePointsRecord(user.getId(), rewardPoints, prizeDesc);
 
             long secondsUntilMidnight = getSecondsUntilMidnight();
-            stringRedisTemplate.opsForValue().set(
-                    countKey,
-                    String.valueOf(todayCount + 1),
-                    secondsUntilMidnight,
-                    TimeUnit.SECONDS
-            );
+            runAfterCommit(() -> {
+                try {
+                    stringRedisTemplate.opsForValue().set(
+                            countKey,
+                            String.valueOf(todayCount + 1),
+                            secondsUntilMidnight,
+                            TimeUnit.SECONDS
+                    );
+                } catch (Exception redisEx) {
+                    log.warn("[积分] 事务提交后更新每日次数缓存失败，error:{}", redisEx.getMessage());
+                }
+            });
 
             invalidatePointsCache(user.getId());
 
@@ -179,6 +243,7 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
 
             return Result.ok(result);
         } catch (Exception e) {
+            markRollbackOnly();
             log.error("[抽奖] 失败，userId:{}, error:{}", user.getId(), e.getMessage(), e);
             return Result.fail(AppMessages.POINTS_LOTTERY_FAIL);
         } finally {
@@ -246,19 +311,25 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
             }
 
             // 保存积分变动记录（用于对账和审计）
-            savePointsRecord(user.getId(), -COUPON_COST,
+            savePointsRecord(user.getId(), -COUPON_COST, 2,
                     String.format("积分兑换优惠券-消耗%d积分-优惠券ID:%d", COUPON_COST, coupon.getId()));
 
             log.info("[兑换优惠券成功] userId:{}, couponId:{}, 扣减积分:{}, 有效期至:{}",
                     user.getId(), coupon.getId(), COUPON_COST, coupon.getExpireTime());
 
             long secondsUntilMidnight = getSecondsUntilMidnight();
-            stringRedisTemplate.opsForValue().set(
-                    countKey,
-                    String.valueOf(todayCount + 1),
-                    secondsUntilMidnight,
-                    TimeUnit.SECONDS
-            );
+            runAfterCommit(() -> {
+                try {
+                    stringRedisTemplate.opsForValue().set(
+                            countKey,
+                            String.valueOf(todayCount + 1),
+                            secondsUntilMidnight,
+                            TimeUnit.SECONDS
+                    );
+                } catch (Exception redisEx) {
+                    log.warn("[积分] 事务提交后更新每日次数缓存失败，error:{}", redisEx.getMessage());
+                }
+            });
 
             invalidatePointsCache(user.getId());
 
@@ -279,7 +350,12 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
 
             return Result.ok(result);
         } catch (Exception e) {
+            // 插入优惠券后任何异常都必须回滚事务，不能因 catch 吞异常而免费发券
+            markRollbackOnly();
             log.error("[兑换优惠券] 失败，userId:{}, error:{}", user.getId(), e.getMessage(), e);
+            if (e.getMessage() != null && e.getMessage().startsWith("积分不足")) {
+                return Result.fail(e.getMessage());
+            }
             return Result.fail("兑换失败，请稍后重试");
         } finally {
             DistributedLockUtils.unlockAfterTransaction(lock);
@@ -296,9 +372,7 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
         try {
             String cacheKey = CACHE_POINTS_BALANCE_KEY + user.getId();
 
-            log.info("[查询积分] 开始查询 - userId:{}, 将清除缓存", user.getId());
-
-            stringRedisTemplate.delete(cacheKey);
+            log.info("[查询积分] 开始查询 - userId:{}", user.getId());
 
             Map<String, Object> result = buildPointsResult(user.getId());
 
@@ -419,10 +493,14 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
     }
 
     private void savePointsRecord(Long userId, int points, String description) {
+        savePointsRecord(userId, points, 4, description);
+    }
+
+    private void savePointsRecord(Long userId, int points, int type, String description) {
         PointsRecord record = new PointsRecord();
         record.setUserId(userId);
         record.setPoints(points);
-        record.setType(4);
+        record.setType(type);
         record.setDescription(description);
         record.setCreateTime(LocalDateTime.now());
         save(record);
@@ -482,6 +560,29 @@ public class PointsServiceImpl extends ServiceImpl<PointsRecordMapper, PointsRec
             }
         }
         return probabilities.length - 1;
+    }
+
+    private void markRollbackOnly() {
+        try {
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            }
+        } catch (Exception ex) {
+            log.warn("[积分] 标记事务回滚失败: {}", ex.getMessage());
+        }
+    }
+
+    private void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
+        }
     }
 
     private long getSecondsUntilMidnight() {

@@ -34,8 +34,8 @@ let smsTimer = null
 
 // 🔐 验证码相关
 const captchaCode = ref('')
-const captchaCanvas = ref(null)
-const generatedCaptcha = ref('')
+const captchaImage = ref('')
+const captchaId = ref('')
 const captchaLoading = ref(false)
 
 // 📊 设备指纹
@@ -57,65 +57,23 @@ let lockoutEndTime = null
 let lockoutTimer = null
 
 /**
- * 生成图形验证码（符合日系轻亚风配色）
+ * 从后端获取图形验证码（答案存服务端 Redis，登录时服务端一次性核销）
  */
-function generateCaptcha() {
-  const canvas = captchaCanvas.value
-  if (!canvas) return
-
-  const ctx = canvas.getContext('2d')
-  const width = canvas.width
-  const height = canvas.height
-
-  // 使用暖白背景
-  ctx.fillStyle = '#f9f8f4'
-  ctx.fillRect(0, 0, width, height)
-
-  // 灰绿色系字符
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-  let code = ''
-
-  for (let i = 0; i < 4; i++) {
-    const char = chars[Math.floor(Math.random() * chars.length)]
-    code += char
-
-    // 使用深绿/褐色系文字
-    ctx.font = `${18 + Math.random() * 8}px "Source Sans 3", sans-serif`
-    ctx.fillStyle = `rgb(${45 + Math.random() * 30}, ${58 + Math.random() * 20}, ${49 + Math.random() * 20})`
-    ctx.textBaseline = 'middle'
-
-    const x = 10 + i * (width - 20) / 4 + Math.random() * 5
-    const y = height / 2 + Math.random() * 8 - 4
-    const angle = (Math.random() - 0.5) * 0.35
-
-    ctx.save()
-    ctx.translate(x, y)
-    ctx.rotate(angle)
-    ctx.fillText(char, 0, 0)
-    ctx.restore()
+async function generateCaptcha() {
+  captchaLoading.value = true
+  try {
+    const res = await api.getCaptcha()
+    const data = res?.data || {}
+    captchaImage.value = data.image || ''
+    captchaId.value = data.captchaId || ''
+    console.log('[Login] 服务端图形验证码已获取')
+  } catch (e) {
+    captchaImage.value = ''
+    captchaId.value = ''
+    console.error('[Login] 获取图形验证码失败:', e?.message || e)
+  } finally {
+    captchaLoading.value = false
   }
-
-  // 柔和的干扰线（灰绿/棕色系）
-  for (let i = 0; i < 3; i++) {
-    ctx.strokeStyle = `rgba(${166 + Math.random() * 40}, ${186 - Math.random() * 30}, ${174 - Math.random() * 30}, 0.25)`
-    ctx.lineWidth = 1
-    ctx.beginPath()
-    ctx.moveTo(Math.random() * width, Math.random() * height)
-    ctx.lineTo(Math.random() * width, Math.random() * height)
-    ctx.stroke()
-  }
-
-  // 细腻的干扰点
-  for (let i = 0; i < 25; i++) {
-    ctx.fillStyle = `rgba(${150 + Math.random() * 50}, ${116 + Math.random() * 50}, ${98 + Math.random() * 50}, 0.15)`
-    ctx.beginPath()
-    ctx.arc(Math.random() * width, Math.random() * height, 1, 0, 2 * Math.PI)
-    ctx.fill()
-  }
-
-  generatedCaptcha.value = code.toLowerCase()
-
-  console.log('[Login] 验证码已生成:', code)
 }
 
 function refreshCaptcha() {
@@ -133,12 +91,13 @@ function validateCaptcha() {
     return false
   }
 
-  if (captchaCode.value.trim().toLowerCase() !== generatedCaptcha.value) {
-    error.value = '验证码错误，请重新输入'
+  if (!captchaId.value) {
+    error.value = '验证码已失效，请点击刷新'
     refreshCaptcha()
     return false
   }
 
+  // 答案正确性由登录接口在服务端校验并一次性核销
   return true
 }
 
@@ -281,18 +240,10 @@ function validateInput() {
     return false
   }
 
-  if (password.value.length < 6 || password.value.length > 32) {
-    error.value = '密码长度应在6-32位之间'
-    return false
-  }
-
-  if (!checkSqlInjection(password.value).safe) {
-    error.value = '输入包含非法字符'
-    return false
-  }
-
-  if (!detectXssAttack(password.value).safe) {
-    error.value = '输入包含非法内容'
+  // 登录允许历史 6 位老密码；BCrypt 密文比对与参数化查询不存在 SQL 注入风险，
+  // 原先对密码做 SQL 关键字子串拦截会误伤 Update123/select2026 等正常密码，已移除
+  if (password.value.length < 6 || password.value.length > 128) {
+    error.value = '密码长度应在6-128位之间'
     return false
   }
 
@@ -422,7 +373,8 @@ const handleLogin = throttle(async () => {
           phone.value,
           buildCredential(password.value),
           {
-            captcha: captchaCode.value,
+            captchaId: captchaId.value,
+            captcha: captchaCode.value.trim(),
             deviceFingerprint: deviceFingerprint.value,
             timestamp: Date.now(),
             clientType: 'web_admin'
@@ -470,8 +422,8 @@ const handleLogin = throttle(async () => {
 
     // ✅ 保存CSRF Token（用于后续POST/PUT/DELETE请求的CSRF校验）
     if (res.data && res.data.csrfToken) {
-      localStorage.setItem('csrf_token', res.data.csrfToken)
-      localStorage.setItem('csrf_token_time', Date.now().toString())
+      sessionStorage.setItem('csrf_token', res.data.csrfToken)
+      sessionStorage.setItem('csrf_token_time', Date.now().toString())
       console.log('[Login] CSRF Token已保存:', res.data.csrfToken.substring(0, 8) + '...', '有效期为1小时')
     }
 
@@ -509,7 +461,7 @@ const handleLogin = throttle(async () => {
     if (loginAttempts >= LOGIN_CONFIG.maxAttempts) {
       setLockout()
 
-      const remaining = formatRemainingTime(LOGIN_CONFIG.lockoutDuration / 1000)
+      const remaining = formatRemainingTime(LOGIN_CONFIG.lockoutDuration)
       error.value = `错误次数过多！账号已锁定 ${remaining}`
 
       startLockoutCountdown()
@@ -523,6 +475,14 @@ const handleLogin = throttle(async () => {
         error.value = `手机号或密码错误（剩余${remain}次，失败${LOGIN_CONFIG.requireCaptchaAfterFailures}次后将需验证码）`
       } else {
         error.value = `手机号或密码错误（剩余${remain}次）`
+      }
+
+      if (businessErrorMsg && businessErrorMsg.includes('图形验证码')) {
+        // 后端判定已连续失败达到阈值：弹出验证码输入框并拉取新图
+        if (loginAttempts < LOGIN_CONFIG.requireCaptchaAfterFailures) {
+          loginAttempts = LOGIN_CONFIG.requireCaptchaAfterFailures
+          localStorage.setItem('login_attempts', String(loginAttempts))
+        }
       }
 
       if (loginAttempts >= LOGIN_CONFIG.requireCaptchaAfterFailures) {
@@ -734,15 +694,24 @@ onUnmounted(() => {
                 @keyup.enter="handleLogin"
               />
 
-              <!-- 验证码画布 -->
-              <canvas
-                ref="captchaCanvas"
+              <!-- 服务端图形验证码 -->
+              <img
+                v-if="captchaImage"
+                :src="captchaImage"
                 class="captcha-canvas"
+                style="cursor: pointer; object-fit: contain"
                 width="120"
                 height="40"
+                alt="图形验证码"
                 title="点击刷新验证码"
                 @click="refreshCaptcha"
               />
+              <div
+                v-else
+                class="captcha-canvas"
+                style="display: flex; align-items: center; justify-content: center; font-size: 12px; cursor: pointer"
+                @click="refreshCaptcha"
+              >点击加载</div>
 
               <!-- 刷新按钮 -->
               <button

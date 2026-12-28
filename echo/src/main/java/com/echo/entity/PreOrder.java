@@ -65,8 +65,8 @@ public class PreOrder implements Serializable {
 
     @NotNull(message = OrderMessages.PRE_ORDER_STATUS_NOT_EMPTY)
     @Min(value = 0, message = OrderMessages.PRE_ORDER_STATUS_MIN)
-    @Max(value = 4, message = OrderMessages.PRE_ORDER_STATUS_MAX)
-    @Schema(description = "状态: 0=待支付, 4=已取消", example = "0")
+    @Max(value = 5, message = OrderMessages.PRE_ORDER_STATUS_MAX)
+    @Schema(description = "状态: 0=待支付, 4=已取消, 5=取消处理中", example = "0")
     private Integer status;
 
     @NotNull(message = OrderMessages.CREATE_TIME_NOT_EMPTY)

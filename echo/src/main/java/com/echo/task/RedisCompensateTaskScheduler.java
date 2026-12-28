@@ -91,6 +91,10 @@ public class RedisCompensateTaskScheduler {
     @Resource
     private DefaultRedisScript<Long> seckillRefundScript;
 
+    /** 秒杀幂等退款Lua脚本(按任务幂等Key去重，重试不会重复加库存) */
+    @Resource
+    private DefaultRedisScript<Long> seckillRefundIdempotentScript;
+
     /** 订单指标监控服务(可选) */
     @Resource
     private OrderMetricsService orderMetricsService;
@@ -169,27 +173,10 @@ public class RedisCompensateTaskScheduler {
                 return null;
             });
         } catch (Exception scanEx) {
-            log.warn("[补偿任务] SCAN失败，降级为keys() - error:{}", scanEx.getMessage());
-            fallbackToKeysCommand(taskKeys);
+            log.warn("[补偿任务] SCAN失败，本轮使用已扫描到的部分结果继续处理（不降级阻塞式KEYS） - error:{}", scanEx.getMessage());
         }
 
         return taskKeys;
-    }
-
-    /**
-     * 降级方案：使用keys()命令(SCAN失败时使用)
-     *
-     * @param taskKeys 任务Key集合(用于填充结果)
-     */
-    private void fallbackToKeysCommand(Set<String> taskKeys) {
-        try {
-            Set<String> keys = stringRedisTemplate.keys(TASK_KEY_PREFIX + "*");
-            if (keys != null) {
-                taskKeys.addAll(keys);
-            }
-        } catch (Exception keysEx) {
-            log.error("[补偿任务] keys()也失败，终止本轮 - error:{}", keysEx.getMessage());
-        }
     }
 
     /**
@@ -248,7 +235,7 @@ public class RedisCompensateTaskScheduler {
 
         } catch (Exception e) {
             stats.failedCount++;
-            clearProcessingMark(extractTaskIdFromKey(taskKey));
+            clearProcessingMark(taskKey);
             log.error("[补偿任务] 处理异常 - taskKey:{}, error:{}", taskKey, e.getMessage(), e);
         }
     }
@@ -538,23 +525,41 @@ public class RedisCompensateTaskScheduler {
             String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
             String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
             int quantity = extractQuantity(task);
+            String idemKey = resolveRefundIdemKey(task);
 
-            Long result = executeSeckillRefundLua(stockKey, orderKey, userId, quantity);
+            Long result = stringRedisTemplate.execute(
+                    seckillRefundIdempotentScript,
+                    Arrays.asList(stockKey, orderKey, idemKey),
+                    String.valueOf(userId),
+                    String.valueOf(quantity)
+            );
 
-            if (result != null && result == LUA_RESULT_SUCCESS) {
-                log.info("[补偿任务-秒杀退款成功] 库存已释放{}张，用户记录已清除 - ticketId:{}, userId:{}",
-                        quantity, ticketId, userId);
+            // 0=本次释放成功；1=该幂等Key已处理过（主链路或上一次任务已释放），重复重试不重复加库存
+            if (result != null && (result == 0L || result == 1L)) {
+                log.info("[补偿任务-秒杀退款成功] result:{}, 库存释放{}张，用户记录已清除 - ticketId:{}, userId:{}",
+                        result, quantity, ticketId, userId);
                 return true;
-            } else {
-                log.warn("[补偿任务-秒杀退款失败] Lua返回错误码:{} - ticketId:{}, userId:{}, quantity:{}",
-                        result, ticketId, userId, quantity);
-                return false;
             }
+            log.warn("[补偿任务-秒杀退款失败] Lua返回错误码:{} - ticketId:{}, userId:{}, quantity:{}",
+                    result, ticketId, userId, quantity);
+            return false;
         } catch (Exception e) {
             log.error("[补偿任务-秒杀退款异常] - ticketId:{}, userId:{}, error:{}",
                     ticketId, userId, e.getMessage(), e);
             return false;
         }
+    }
+
+    /**
+     * 解析补偿任务的退款幂等Key：优先使用任务创建方写入的 Key（与主链路一致），历史任务回落为任务ID维度
+     */
+    private String resolveRefundIdemKey(Map<String, Object> task) {
+        Object idemKey = task != null ? task.get("idemKey") : null;
+        if (idemKey != null && !String.valueOf(idemKey).isEmpty()) {
+            return String.valueOf(idemKey);
+        }
+        Object taskId = task != null ? task.get("id") : null;
+        return "seckill:refund:done:task:" + taskId;
     }
 
     /**
@@ -568,24 +573,6 @@ public class RedisCompensateTaskScheduler {
             return DEFAULT_QUANTITY;
         }
         return ((Number) task.get("quantity")).intValue();
-    }
-
-    /**
-     * 执行秒杀退款Lua脚本
-     *
-     * @param stockKey 库存Key
-     * @param orderKey 用户集合Key
-     * @param userId   用户ID
-     * @param quantity 数量
-     * @return Lua脚本返回值
-     */
-    private Long executeSeckillRefundLua(String stockKey, String orderKey, Long userId, int quantity) {
-        return stringRedisTemplate.execute(
-                seckillRefundScript,
-                Arrays.asList(stockKey, orderKey),
-                String.valueOf(userId),
-                String.valueOf(quantity)
-        );
     }
 
     /**

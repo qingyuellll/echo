@@ -48,6 +48,31 @@ public class AuthComponent {
         return val != null ? val.toString() : null;
     }
 
+    /** 验证码核销脚本：GET 比对与 DEL 原子执行，同一验证码并发只能成功一次 */
+    private static final DefaultRedisScript<Long> CONSUME_CODE_SCRIPT =
+            new DefaultRedisScript<>(
+                    "local v = redis.call('get', KEYS[1]) "
+                            + "if not v then return -1 end "
+                            + "if v == ARGV[1] then redis.call('del', KEYS[1]) return 1 end "
+                            + "return 0",
+                    Long.class);
+
+    /**
+     * 原子核销验证码：匹配则删除并返回 true，不匹配/不存在保持原状返回 false。
+     * 返回值：1=匹配并已核销，0=不匹配，-1=验证码不存在或已过期
+     */
+    public long consumeCode(String codeKey, String inputCode) {
+        if (codeKey == null || inputCode == null) {
+            return -1L;
+        }
+        Long result = stringRedisTemplate.execute(
+                CONSUME_CODE_SCRIPT,
+                Collections.singletonList(codeKey),
+                inputCode
+        );
+        return result != null ? result : -1L;
+    }
+
     public void deleteCode(String codeKey) {
         stringRedisTemplate.delete(codeKey);
     }

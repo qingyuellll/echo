@@ -8,9 +8,11 @@ module.exports = {
   extends: [
     'eslint:recommended',
     'plugin:vue/vue3-recommended',
-    '@typescript-eslint/recommended'
+    'plugin:@typescript-eslint/recommended'
   ],
+  parser: 'vue-eslint-parser',
   parserOptions: {
+    parser: '@typescript-eslint/parser',
     ecmaVersion: 'latest',
     sourceType: 'module'
   },
@@ -18,11 +20,13 @@ module.exports = {
     'vue',
     '@typescript-eslint'
   ],
+  ignorePatterns: [
+    'dist',
+    'node_modules'
+  ],
   rules: {
-    // ==================== Strict Mode v2.0 规则 ====================
-    
     // TypeScript 严格模式相关
-    '@typescript-eslint/no-unused-vars': ['error', { 
+    '@typescript-eslint/no-unused-vars': ['error', {
       argsIgnorePattern: '^_',
       varsIgnorePattern: '^_'
     }],
@@ -39,59 +43,64 @@ module.exports = {
     'no-console': process.env.NODE_ENV === 'production' ? 'warn' : 'off',
     'no-debugger': process.env.NODE_ENV === 'production' ? 'error' : 'off',
 
-    // ==================== 废弃字段检测规则（自定义） ====================
-    
-    // Show 实体废弃字段
-    'no-restricted-properties': ['error', {
-      object: 'show',
-      property: 'posterUrl',
-      message: '❌ show.posterUrl 已废弃，请使用 show.images 并解析第一张图片。参考：docs/FIELD_MIGRATION_GUIDE.md'
-    }, {
-      object: 'show',
-      property: 'beginTime',
-      message: '❌ show.beginTime 已废弃，请使用 show.openTime。参考：docs/FIELD_MIGRATION_GUIDE.md'
-    }, {
-      object: 'show',
-      property: 'venue',
-      message: '❌ show.venue 已废弃，请使用 show.address。参考：docs/FIELD_MIGRATION_GUIDE.md'
-    }],
-
-    // Ticket/Order 实体废弃字段
-    'no-restricted-properties': ['error', {
-      object: 'ticket',
-      property: 'ticketName',
-      message: '❌ ticket.ticketName 已废弃，请使用 ticket.title 或 order.ticketTitle。参考：docs/FIELD_MIGRATION_GUIDE.md'
-    }, {
-      object: 'order',
-      property: 'ticketName',
-      message: '❌ order.ticketName 已废弃，请使用 order.ticketTitle。参考：docs/FIELD_MIGRATION_GUIDE.md'
-    }, {
-      object: 'order',
-      property: 'orderNo',
-      message: '❌ order.orderNo 已废弃，请使用 order.id（雪花算法ID作为订单号）。参考：docs/FIELD_MIGRATION_GUIDE.md'
-    }],
-
-    // User 实体废弃字段
-    'no-restricted-properties': ['error', {
-      object: 'user',
-      property: 'name',
-      message: '❌ user.name 已废弃，请使用 user.nickName。参考：docs/FIELD_MIGRATION_GUIDE.md'
-    }, {
-      object: 'user',
-      property: 'nickname',
-      message: '❌ user.nickname 已废弃，请使用 user.nickName。参考：docs/FIELD_MIGRATION_GUIDE.md'
-    }, {
-      object: 'user',
-      property: 'username',
-      message: '❌ user.username 已废弃，请使用 user.nickName。参考：docs/FIELD_MIGRATION_GUIDE.md'
-    }]
+    // 废弃字段检测规则（原先拆成 3 个同名 key 会被 JS 对象覆盖只剩最后一个，已合并为单条规则）
+    'no-restricted-properties': ['error',
+      {
+        object: 'show',
+        property: 'posterUrl',
+        message: '❌ show.posterUrl 已废弃，请使用 show.images 并解析第一张图片。'
+      },
+      {
+        object: 'show',
+        property: 'beginTime',
+        message: '❌ show.beginTime 已废弃，请使用 show.openTime。'
+      },
+      {
+        object: 'show',
+        property: 'venue',
+        message: '❌ show.venue 已废弃，请使用 show.address。'
+      },
+      {
+        object: 'ticket',
+        property: 'ticketName',
+        message: '❌ ticket.ticketName 已废弃，请使用 ticket.title 或 order.ticketTitle。'
+      },
+      {
+        object: 'order',
+        property: 'ticketName',
+        message: '❌ order.ticketName 已废弃，请使用 order.ticketTitle。'
+      },
+      {
+        object: 'order',
+        property: 'orderNo',
+        message: '❌ order.orderNo 已废弃，请使用 order.id（雪花算法ID作为订单号）。'
+      },
+      {
+        object: 'user',
+        property: 'name',
+        message: '❌ user.name 已废弃，请使用 user.nickName。'
+      },
+      {
+        object: 'user',
+        property: 'nickname',
+        message: '❌ user.nickname 已废弃，请使用 user.nickName。'
+      },
+      {
+        object: 'user',
+        property: 'username',
+        message: '❌ user.username 已废弃，请使用 user.nickName。'
+      }
+    ]
   },
-  
+
   overrides: [
+    {
+      files: ['*.ts', '*.tsx'],
+      parser: '@typescript-eslint/parser'
+    },
     {
       files: ['*.vue'],
       rules: {
-        // Vue 文件特殊规则
         'vue/attribute-hyphenation': ['error', 'never'],
         'vue/v-on-event-hyphenation': ['error', 'never']
       }

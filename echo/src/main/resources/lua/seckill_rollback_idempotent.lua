@@ -1,7 +1,7 @@
 -- 秒杀库存幂等回滚：同一预订单的重复回滚只执行一次 INCRBY/SREM/DEL
 -- KEYS[1]: 秒杀库存Key (seckill:stock:{ticketId})
 -- KEYS[2]: 已购用户集合Key (seckill:order:{ticketId})
--- KEYS[3]: 待支付预订单缓存Key (seckill:pending:{preOrderId})
+-- KEYS[3]: 待支付预订单缓存Key (pending:pre_order:{preOrderId})
 -- KEYS[4]: 回滚幂等Key (seckill:rollback:done:{preOrderId})
 -- ARGV[1]: 用户ID
 -- ARGV[2]: 回滚数量

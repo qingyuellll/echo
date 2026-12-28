@@ -199,9 +199,14 @@ public class NotificationConsumer implements RocketMQListener<NotificationMessag
      * @param userId 用户ID
      */
     private void invalidateUnreadCache(Long userId) {
-        String cacheKey = RedisConstants.CACHE_NOTIFICATION_UNREAD_KEY + userId;
-        stringRedisTemplate.delete(cacheKey);
-        log.debug("[通知] 未读缓存已清除 - userId:{}", userId);
+        try {
+            String cacheKey = RedisConstants.CACHE_NOTIFICATION_UNREAD_KEY + userId;
+            stringRedisTemplate.delete(cacheKey);
+            log.debug("[通知] 未读缓存已清除 - userId:{}", userId);
+        } catch (Exception e) {
+            // 通知已入库，缓存失效失败只记日志，不能触发消息重投导致重复通知
+            log.warn("[通知] 未读缓存清除失败（不影响已入库通知） - userId:{}, error:{}", userId, e.getMessage());
+        }
     }
 
     /**

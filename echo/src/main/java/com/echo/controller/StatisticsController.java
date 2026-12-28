@@ -65,6 +65,10 @@ public class StatisticsController {
             @Parameter(description = "统计天数", example = "7")
             @RequestParam(value = "days", defaultValue = "7") Integer days) {
 
+        if (com.echo.utils.UserHolder.getAdmin() == null) {
+            log.warn("[Controller] 非管理员尝试查询销售趋势统计");
+            return Result.fail(com.echo.constants.AppMessages.PERMISSION_ADMIN_REQUIRED);
+        }
         log.debug("[Controller] 查询销售趋势，days:{}", days);
         return statisticsService.salesTrend(days);
     }
@@ -73,6 +77,10 @@ public class StatisticsController {
     @GetMapping("/user-profile")
     public Result<?> userProfile() {
         log.debug("[Controller] 查询用户画像统计");
+        if (com.echo.utils.UserHolder.getAdmin() == null) {
+            log.warn("[Controller] 非管理员尝试查询用户画像统计");
+            return Result.fail(com.echo.constants.AppMessages.PERMISSION_ADMIN_REQUIRED);
+        }
         return statisticsService.userProfile();
     }
 

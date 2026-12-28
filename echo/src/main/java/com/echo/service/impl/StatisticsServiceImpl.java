@@ -74,19 +74,23 @@ public class StatisticsServiceImpl implements IStatisticsService {
             }
 
             String cacheKey = CACHE_STATISTICS_KEY + "hotShows:" + limitInt;
+            // 带 LBS 坐标时会按与用户的距离重排结果，不能用同一 cacheKey 读写共享缓存，
+            // 否则第一个带位置的用户会把“按距离排序+自己位置距离”的结果写进全局缓存，污染所有无位置请求。
+            boolean cacheable = (x == null || y == null);
 
-            // 2. 尝试从Redis读取缓存
+            // 2. 尝试从Redis读取缓存（仅无位置请求使用共享缓存）
             log.debug("[热门演出] 尝试从Redis读取缓存，key:{}", cacheKey);
-            String json = stringRedisTemplate.opsForValue().get(cacheKey);
-
-            if (json != null) {
-                if ("[]".equals(json)) {
-                    log.debug("[热门演出] 命中空值缓存（防穿透），返回空列表");
-                    return Result.ok(Collections.emptyList());
+            if (cacheable) {
+                String json = stringRedisTemplate.opsForValue().get(cacheKey);
+                if (json != null) {
+                    if ("[]".equals(json)) {
+                        log.debug("[热门演出] 命中空值缓存（防穿透），返回空列表");
+                        return Result.ok(Collections.emptyList());
+                    }
+                    List<?> cached = JSONUtil.toList(JSONUtil.parseArray(json), Map.class);
+                    log.info("[热门演出] 缓存命中，返回{}条", cached.size());
+                    return Result.ok(cached);
                 }
-                List<?> cached = JSONUtil.toList(JSONUtil.parseArray(json), Map.class);
-                log.info("[热门演出] 缓存命中，返回{}条", cached.size());
-                return Result.ok(cached);
             }
 
             // 3. 缓存未命中，查DB（优化后：仅3次查询）
@@ -104,8 +108,10 @@ public class StatisticsServiceImpl implements IStatisticsService {
             if (paidOrders.isEmpty()) {
                 // 空值缓存防穿透
                 long ttl = getRandomExpireTime(5L);
-                stringRedisTemplate.opsForValue().set(cacheKey, "[]", ttl, TimeUnit.SECONDS);
-                log.warn("[热门演出] 无支付订单数据，已设置空值缓存，TTL:{}分钟", ttl);
+                if (cacheable) {
+                    stringRedisTemplate.opsForValue().set(cacheKey, "[]", ttl, TimeUnit.SECONDS);
+                }
+                log.warn("[热门演出] 无支付订单数据，已设置空值缓存，TTL:{}秒", ttl);
                 return Result.ok(Collections.emptyList());
             }
 
@@ -147,7 +153,9 @@ public class StatisticsServiceImpl implements IStatisticsService {
             List<Show> allShows = showService.list(showQuery);
 
             if (showSales.isEmpty() && allShows.isEmpty()) {
-                stringRedisTemplate.opsForValue().set(cacheKey, "[]", 10, TimeUnit.MINUTES);
+                if (cacheable) {
+                    stringRedisTemplate.opsForValue().set(cacheKey, "[]", 10, TimeUnit.MINUTES);
+                }
                 log.warn("[热门演出] 无有效演出数据，返回空列表");
                 return Result.ok(Collections.emptyList());
             }
@@ -272,10 +280,12 @@ public class StatisticsServiceImpl implements IStatisticsService {
                 log.debug("[热门演出] 未提供位置参数，按销量排序");
             }
 
-            // 8. 写入缓存（随机TTL防雪崩）
+            // 8. 写入缓存（仅无位置全局排序写入，LBS个性化结果不缓存）
             long ttl = getRandomExpireTime(10L);
-            stringRedisTemplate.opsForValue().set(cacheKey, JSONUtil.toJsonStr(result), ttl, TimeUnit.SECONDS);
-            log.info("[热门演出] 成功，共{}条，已缓存，TTL:{}分钟", result.size(), ttl);
+            if (cacheable) {
+                stringRedisTemplate.opsForValue().set(cacheKey, JSONUtil.toJsonStr(result), ttl, TimeUnit.SECONDS);
+            }
+            log.info("[热门演出] 成功，共{}条，已缓存:{}, TTL:{}秒", result.size(), cacheable, ttl);
 
             return Result.ok(result);
 
@@ -286,7 +296,31 @@ public class StatisticsServiceImpl implements IStatisticsService {
     }
 
     /**
-     * 查询销售趋势统计（性能优化版：解决重复查询问题）
+     * 解析 SQL DATE(pay_time) 聚合列的日期值（驱动可能返回 LocalDate / java.sql.Date / String）
+     */
+    private LocalDate parseStatDay(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof LocalDate localDate) {
+            return localDate;
+        }
+        if (value instanceof java.sql.Date sqlDate) {
+            return sqlDate.toLocalDate();
+        }
+        if (value instanceof java.sql.Timestamp timestamp) {
+            return timestamp.toLocalDateTime().toLocalDate();
+        }
+        String text = String.valueOf(value);
+        return text.length() >= 10 ? LocalDate.parse(text.substring(0, 10)) : null;
+    }
+
+    private long toLongValue(Object value) {
+        return value instanceof Number number ? number.longValue() : 0L;
+    }
+
+    /**
+     * 查询销售趋势统计（按天聚合成交订单）
      */
     @Override
     public Result<?> salesTrend(Integer days) {
@@ -315,51 +349,37 @@ public class StatisticsServiceImpl implements IStatisticsService {
                 return Result.ok(cached);
             }
 
-            // 3. 缓存未命中，查DB（优化后：每天仅1次查询）
+            // 3. 缓存未命中，查DB：按天 SQL 聚合成交订单（2=已支付, 3=已核销）。
+            //    退款中(6)、已退款(5)、退款被拒(7) 不计入销售额；金额使用下单时快照
+            //    pay_value * quantity - points_discount，票种改价不影响历史统计，也不再整表加载到内存
             log.info("[销售趋势] 缓存未命中，回源数据库，统计{}天", daysInt);
 
             List<Map<String, Object>> trend = new ArrayList<>();
             LocalDate today = LocalDate.now();
+            LocalDate firstDay = today.minusDays(daysInt - 1);
+
+            QueryWrapper<TicketOrder> rangeQuery = new QueryWrapper<>();
+            rangeQuery.select("DATE(pay_time) AS stat_day",
+                            "COUNT(*) AS order_count",
+                            "SUM(GREATEST(IFNULL(pay_value, 0) * IFNULL(quantity, 1) - IFNULL(points_discount, 0), 0)) AS amount")
+                    .in("status", 2, 3)
+                    .ge("pay_time", firstDay.atStartOfDay())
+                    .lt("pay_time", today.plusDays(1).atStartOfDay())
+                    .groupBy("DATE(pay_time)");
+
+            Map<LocalDate, Map<String, Object>> dayStats = new HashMap<>();
+            for (Map<String, Object> row : ticketOrderService.listMaps(rangeQuery)) {
+                LocalDate day = parseStatDay(row.get("stat_day"));
+                if (day != null) {
+                    dayStats.put(day, row);
+                }
+            }
 
             for (int i = daysInt - 1; i >= 0; i--) {
                 LocalDate date = today.minusDays(i);
-                LocalDateTime start = date.atStartOfDay();
-                LocalDateTime end = date.plusDays(1).atStartOfDay();
-
-                // 【关键优化】合并count和sum为单次查询
-                QueryWrapper<TicketOrder> queryWrapper = new QueryWrapper<>();
-                queryWrapper.ge("pay_time", start)
-                            .lt("pay_time", end);
-
-                List<TicketOrder> dayOrders = ticketOrderService.list(queryWrapper);
-
-                long count = dayOrders.size();
-
-                // 批量查询当天的ticket价格并计算总额
-                long amount = 0L;
-                if (!dayOrders.isEmpty()) {
-                    Set<Long> dayTicketIds = dayOrders.stream()
-                            .map(TicketOrder::getTicketId)
-                            .filter(Objects::nonNull)
-                            .collect(Collectors.toSet());
-
-                    if (!dayTicketIds.isEmpty()) {
-                        List<Ticket> dayTickets = ticketService.listByIds(dayTicketIds);
-                        Map<Long, Ticket> dayTicketMap = dayTickets.stream()
-                                .collect(Collectors.toMap(
-                                        Ticket::getId,
-                                        Function.identity(),
-                                        (v1, v2) -> v1
-                                ));
-
-                        amount = dayOrders.stream()
-                                .mapToLong(o -> {
-                                    Ticket ticket = dayTicketMap.get(o.getTicketId());
-                                    return ticket != null ? ticket.getPayValue() : 0;
-                                })
-                                .sum();
-                    }
-                }
+                Map<String, Object> row = dayStats.get(date);
+                long count = row == null ? 0L : toLongValue(row.get("order_count"));
+                long amount = row == null ? 0L : toLongValue(row.get("amount"));
 
                 Map<String, Object> dayData = new HashMap<>();
                 dayData.put("date", date.toString());
@@ -373,7 +393,7 @@ public class StatisticsServiceImpl implements IStatisticsService {
             // 4. 写入缓存（随机TTL防雪崩）
             long ttl = getRandomExpireTime(10L);
             stringRedisTemplate.opsForValue().set(cacheKey, JSONUtil.toJsonStr(trend), ttl, TimeUnit.SECONDS);
-            log.info("[销售趋势] 成功，共{}天，已缓存，TTL:{}分钟", trend.size(), ttl);
+            log.info("[销售趋势] 成功，共{}天，已缓存，TTL:{}秒", trend.size(), ttl);
 
             return Result.ok(trend);
 

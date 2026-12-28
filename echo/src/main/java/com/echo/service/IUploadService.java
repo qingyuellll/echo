@@ -41,12 +41,4 @@ public interface IUploadService {
      * @return 头像路径
      */
     Result<?> uploadAvatar(MultipartFile avatarFile, Long userId);
-
-    /**
-     * 删除博客图片
-     *
-     * @param filename 要删除的文件名
-     * @return 操作结果
-     */
-    Result<?> deleteBlogImg(String filename);
 }

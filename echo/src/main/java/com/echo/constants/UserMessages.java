@@ -48,8 +48,8 @@ public final class UserMessages {
     // ==================== 字段校验相关 ====================
 
     /** 城市名称 */
-    public static final String CITY_TOO_LONG = "城市名称不能超过50个字符";
+    public static final String CITY_TOO_LONG = "城市名称不能超过32个字符";
 
     /** 个人简介 */
-    public static final String INTRODUCE_TOO_LONG = "个人简介不能超过200个字符";
+    public static final String INTRODUCE_TOO_LONG = "个人简介不能超过128个字符";
 }

@@ -108,8 +108,9 @@
         <div class="detail-item"><label>用户</label><span>{{ currentOrder.userName }}</span></div>
         <div class="detail-item"><label>票种</label><span>{{ currentOrder.ticketTitle }}</span></div>
         <div class="detail-item"><label>演出</label><span>{{ currentOrder.showName }}</span></div>
-        <div class="detail-item"><label>支付金额</label><span>¥{{ formatPrice(currentOrder.payValue) }}</span></div>
-        <div class="detail-item"><label>实付金额</label><span>¥{{ formatPrice(currentOrder.actualValue) }}</span></div>
+        <div class="detail-item"><label>商品原价</label><span>¥{{ formatPrice(currentOrder.actualValue) }}</span></div>
+        <div class="detail-item"><label>积分抵扣</label><span>-¥{{ formatPrice(currentOrder.pointsDiscount || 0) }}</span></div>
+        <div class="detail-item"><label>实付金额</label><span>¥{{ formatPrice(currentOrder.payValue) }}</span></div>
         <div class="detail-item"><label>支付方式</label><span>{{ currentOrder.payType === 1 ? '模拟支付' : '未知' }}</span></div>
         <div class="detail-item"><label>状态</label><span :class="['status-tag', 'status-' + currentOrder.status]">{{ statusMap[currentOrder.status] }}</span></div>
         <div class="detail-item"><label>创建时间</label><span>{{ formatTime(currentOrder.createTime) }}</span></div>

@@ -38,8 +38,8 @@ public final class AuthMessages {
     public static final String PASSWORD_SAME_AS_OLD = "新密码不能与旧密码相同";
     public static final String PASSWORD_NOT_SET = "用户尚未设置密码，请先设置密码";
     public static final String PASSWORD_EMPTY = "密码不能为空";
-    public static final String PASSWORD_MIN_LENGTH = "密码长度不能少于6位";
-    public static final String PASSWORD_MAX_LENGTH = "密码长度不能超过20位";
+    public static final String PASSWORD_MIN_LENGTH = "密码长度不能少于8位";
+    public static final String PASSWORD_MAX_LENGTH = "密码长度不能超过128位";
     public static final String PASSWORD_UPDATE_FAIL_PREFIX = "密码更新失败：";
     public static final String PASSWORD_OLD_REQUIRED = "请输入旧密码";
     public static final String PASSWORD_CHANGE_FAIL_RETRY = "密码修改失败，请稍后重试";
@@ -60,7 +60,4 @@ public final class AuthMessages {
 
     /** 手机号格式 */
     public static final String PHONE_FORMAT_INVALID = "手机号格式不正确";
-
-    /** 密码长度 */
-    public static final String PASSWORD_LENGTH_INVALID = "密码长度应为6-20位";
 }

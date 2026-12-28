@@ -68,14 +68,16 @@ public class MvConfig implements WebMvcConfigurer {
     public void addInterceptors(InterceptorRegistry registry) {
         List<String> fullyPublic = mvcProperties.getFullyPublic();
         List<String> authOptional = mvcProperties.getAuthOptional();
-        List<String> specialLogin = mvcProperties.getSpecialLoginPaths();
         String adminLogoutPath = mvcProperties.getAdminLogoutPath();
         List<String> bootstrapPaths = mvcProperties.getBootstrapPaths();
 
         List<String> loginExcludes = new ArrayList<>(fullyPublic);
-        loginExcludes.addAll(authOptional);
         // 引导入口不依赖登录态，授权由引导令牌完成
         loginExcludes.addAll(bootstrapPaths);
+        // 登出接口保持幂等：即使 Token 已过期也允许进入 Controller 完成清理
+        if (adminLogoutPath != null && !adminLogoutPath.isBlank()) {
+            loginExcludes.add(adminLogoutPath);
+        }
 
         String[] loginExcludeArr = loginExcludes.toArray(new String[0]);
         String[] refreshExcludeArr = fullyPublic.toArray(new String[0]);
@@ -86,7 +88,7 @@ public class MvConfig implements WebMvcConfigurer {
                 .order(0);
 
         List<String> adminRoleExcludes = new ArrayList<>(
-                Arrays.asList("/admin/login", "/admin/code", adminLogoutPath));
+                Arrays.asList("/admin/login", "/admin/code", "/admin/captcha", adminLogoutPath));
         adminRoleExcludes.addAll(bootstrapPaths);
 
         AdminRoleInterceptor adminRoleInterceptor = new AdminRoleInterceptor();
@@ -96,11 +98,8 @@ public class MvConfig implements WebMvcConfigurer {
                 .order(1);
         log.info("[MvcConfig] AdminRoleInterceptor 已注册 - /admin/** 强制管理员身份校验");
 
-        registry.addInterceptor(new LoginInterceptor())
-                .addPathPatterns(specialLogin.toArray(new String[0]))
-                .order(2);
-
-        registry.addInterceptor(new LoginInterceptor())
+        // authOptional 不再按路径整体排除拦截器，交由 LoginInterceptor 内部仅放行只读方法并限制 {id} 为数字段
+        registry.addInterceptor(new LoginInterceptor(authOptional))
                 .addPathPatterns("/**")
                 .excludePathPatterns(loginExcludeArr)
                 .order(3);
@@ -117,7 +116,7 @@ public class MvConfig implements WebMvcConfigurer {
                     .addPathPatterns("/**")
                     .excludePathPatterns(csrfExcludes.toArray(new String[0]))
                     .order(4);
-            log.info("[MvcConfig] CSRF 防护已启用 - 接口数:{}，排除数:{}", csrfExcludes.size(), csrfExcludes.size());
+            log.info("[MvcConfig] CSRF 防护已启用 - 排除路径数:{}", csrfExcludes.size());
         } else {
             log.info("[MvcConfig] CSRF 防护已禁用（csrf.enabled=false）");
         }
@@ -144,8 +143,6 @@ public class MvConfig implements WebMvcConfigurer {
         private List<String> authOptional = new ArrayList<>();
 
         private String adminLogoutPath = "/admin/logout";
-
-        private List<String> specialLoginPaths = new ArrayList<>();
 
         /**
          * 引导入口：不校验登录态、不要求管理员身份、不校验 CSRF，

@@ -421,10 +421,10 @@ public class UserController {
                       规则说明：
                       1. 已设置密码的用户：需提供旧密码+新密码+验证码
                       2. 未设置密码的用户：只需提供新密码+验证码
-                      3. 新密码长度：6-20个字符
+                      3. 新密码长度：8-20个字符
                       4. 新密码不能与旧密码相同
 
-                      安全提醒：修改密码后旧Token仍然有效，建议重新登录。""")
+                      安全提醒：修改密码成功后当前登录Token立即失效，需重新登录。""")
     @PutMapping("/password")
     public Result<?> changePassword(
             @Valid

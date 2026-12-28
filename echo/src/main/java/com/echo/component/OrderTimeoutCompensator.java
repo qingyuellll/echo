@@ -54,6 +54,13 @@ public class OrderTimeoutCompensator {
     private final ISeatService seatService;
     private final PlatformTransactionManager transactionManager;
 
+    /** 秒杀库存幂等回滚脚本（按预订单ID去重，重复调用不会重复加库存） */
+    @javax.annotation.Resource
+    private org.springframework.data.redis.core.script.DefaultRedisScript<Long> seckillRollbackIdempotentScript;
+
+    @javax.annotation.Resource
+    private org.springframework.data.redis.core.StringRedisTemplate stringRedisTemplate;
+
     private TransactionTemplate transactionTemplate;
 
     @PostConstruct
@@ -171,5 +178,80 @@ public class OrderTimeoutCompensator {
             throw new IllegalStateException("预订单删除失败 - tempId:" + tempId + ", status:" + remaining.getStatus());
         }
         log.info("[超时补偿] 预订单行已不存在，按幂等完成 - tempId:{}", tempId);
+    }
+
+    /**
+     * 完整超时取消编排（MQ 延时消息与定时补偿共用同一入口）：
+     * 1. 第一阶段事务：0→5 抢占、普通票库存回补、预占座位释放
+     * 2. 秒杀票 Redis 库存按预订单ID幂等回滚
+     * 3. 删除取消处理中预订单行
+     *
+     * @param preOrder 过期预订单
+     * @return 释放的座位ID列表；预订单已被其它流程处理（支付/取消完成）时返回 null
+     */
+    public List<Long> cancelExpiredPreOrder(PreOrder preOrder) {
+        BeginResult beginning = beginCancel(preOrder);
+        if (!beginning.proceed()) {
+            return null;
+        }
+        rollbackSeckillStockIdempotent(preOrder);
+        completeCancel(preOrder.getTempId());
+        return beginning.releasedSeatIds();
+    }
+
+    /**
+     * 秒杀票 Redis 库存幂等回滚：
+     * 仅处理秒杀票且库存键存在；Lua 内按 preOrderId 幂等键去重，重复消费/重试不会重复加库存
+     */
+    private void rollbackSeckillStockIdempotent(PreOrder preOrder) {
+        String tempId = preOrder.getTempId();
+        Long ticketId = preOrder.getTicketId();
+        if (ticketId == null) {
+            log.warn("[超时补偿] 无票种信息，跳过秒杀库存回滚 - tempId:{}", tempId);
+            return;
+        }
+        Ticket ticket = ticketService.getById(ticketId);
+        if (ticket == null) {
+            log.warn("[超时补偿] 票种不存在，跳过秒杀库存回滚 - ticketId:{}", ticketId);
+            return;
+        }
+        boolean isSeckill = ticket.getType() != null && ticket.getType() == TICKET_TYPE_SECKILL;
+        if (!isSeckill) {
+            return;
+        }
+
+        String stockKey = com.echo.utils.RedisConstants.SECKILL_STOCK_KEY + ticketId;
+        if (!Boolean.TRUE.equals(stringRedisTemplate.hasKey(stockKey))) {
+            log.warn("[超时补偿] 秒杀库存Key不存在，跳过回滚 - ticketId:{}, tempId:{}", ticketId, tempId);
+            return;
+        }
+
+        Long userId = preOrder.getUserId();
+        int quantity = preOrder.getQuantity() != null ? preOrder.getQuantity() : 1;
+        List<String> keys = java.util.Arrays.asList(
+                stockKey,
+                com.echo.utils.RedisConstants.SECKILL_ORDER_KEY + ticketId,
+                com.echo.utils.RedisConstants.PENDING_PRE_ORDER + tempId,
+                "seckill:rollback:done:" + tempId
+        );
+        Long result = stringRedisTemplate.execute(
+                seckillRollbackIdempotentScript,
+                keys,
+                String.valueOf(userId != null ? userId : 0),
+                String.valueOf(quantity)
+        );
+        if (result == null) {
+            throw new IllegalStateException("秒杀库存回滚脚本返回空结果 - tempId:" + tempId);
+        }
+        if (result == 0L) {
+            log.info("[超时补偿] 秒杀库存回滚成功 - ticketId:{}, userId:{}, quantity:{}, tempId:{}",
+                    ticketId, userId, quantity, tempId);
+        } else if (result == 1L) {
+            log.info("[超时补偿] 秒杀库存已回滚过，幂等命中 - tempId:{}", tempId);
+        } else if (result == 2L) {
+            log.warn("[超时补偿] 秒杀库存Key已不存在，跳过回滚 - ticketId:{}, tempId:{}", ticketId, tempId);
+        } else {
+            throw new IllegalStateException("秒杀库存回滚返回异常值:" + result + " - tempId:" + tempId);
+        }
     }
 }

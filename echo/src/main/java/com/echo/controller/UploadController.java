@@ -39,9 +39,9 @@ public class UploadController {
      * 获取当前登录用户的ID（支持普通用户和管理员）
      *
      * @return 用户ID
-     * @throws RuntimeException 如果未登录
+     * @return 已登录用户/管理员ID；未登录返回 null
      */
-    private Long getCurrentUserId() {
+    private Long getCurrentUserIdOrNull() {
         UserDTO user = UserHolder.getUser();
         AdminDTO admin = UserHolder.getAdmin();
 
@@ -56,7 +56,7 @@ public class UploadController {
         }
 
         log.warn("[UploadController] 上传失败，用户未登录");
-        throw new RuntimeException(AppMessages.PERMISSION_USER_LOGIN_REQUIRED);
+        return null;
     }
 
     @Operation(summary = "上传博客图片/演出海报")
@@ -66,22 +66,18 @@ public class UploadController {
             @Parameter(description = "图片文件（jpg/png/gif/webp，≤10MB）", required = true)
             @RequestParam("file") MultipartFile image) {
 
-        try {
-            Long userId = getCurrentUserId();
-
-            log.info("[Controller] 收到博客图片/演出海报上传请求，userId:{}, 原始文件名:{}, 大小:{}bytes, 类型:{}",
-                    userId,
-                    image != null ? image.getOriginalFilename() : null,
-                    image != null ? image.getSize() : 0,
-                    image != null ? image.getContentType() : null);
-
-            return uploadService.uploadImage(image, userId);
-        } catch (RuntimeException e) {
-            if (e.getMessage().contains(AppMessages.PERMISSION_USER_LOGIN_REQUIRED)) {
-                return Result.fail(AppMessages.PERMISSION_USER_LOGIN_REQUIRED);
-            }
-            throw e;
+        Long userId = getCurrentUserIdOrNull();
+        if (userId == null) {
+            return Result.fail(AppMessages.PERMISSION_USER_LOGIN_REQUIRED);
         }
+
+        log.info("[Controller] 收到博客图片/演出海报上传请求，userId:{}, 原始文件名:{}, 大小:{}bytes, 类型:{}",
+                    userId,
+                image != null ? image.getOriginalFilename() : null,
+                image != null ? image.getSize() : 0,
+                image != null ? image.getContentType() : null);
+
+        return uploadService.uploadImage(image, userId);
     }
 
     @Operation(summary = "上传用户头像")
@@ -91,21 +87,18 @@ public class UploadController {
             @Parameter(description = "头像图片文件（jpg/png/gif/webp，≤5MB）", required = true)
             @RequestParam("file") MultipartFile avatarFile) {
 
-        try {
-            Long userId = getCurrentUserId();
-
-            log.info("[Controller] 收到头像上传请求，userId:{}, 原始文件名:{}, 大小:{}bytes, 类型:{}",
-                    userId,
-                    avatarFile != null ? avatarFile.getOriginalFilename() : null,
-                    avatarFile != null ? avatarFile.getSize() : 0,
-                    avatarFile != null ? avatarFile.getContentType() : null);
-
-            return uploadService.uploadImage(avatarFile, userId);
-        } catch (RuntimeException e) {
-            if (e.getMessage().contains(AppMessages.PERMISSION_USER_LOGIN_REQUIRED)) {
-                return Result.fail(AppMessages.PERMISSION_USER_LOGIN_REQUIRED);
-            }
-            throw e;
+        Long userId = getCurrentUserIdOrNull();
+        if (userId == null) {
+            return Result.fail(AppMessages.PERMISSION_USER_LOGIN_REQUIRED);
         }
+
+        log.info("[Controller] 收到头像上传请求，userId:{}, 原始文件名:{}, 大小:{}bytes, 类型:{}",
+                    userId,
+                avatarFile != null ? avatarFile.getOriginalFilename() : null,
+                avatarFile != null ? avatarFile.getSize() : 0,
+                avatarFile != null ? avatarFile.getContentType() : null);
+
+        // 修复：头像必须走头像上传分支（存 avatars/ 目录），此前误调 uploadImage 存到 blog/ 目录
+        return uploadService.uploadAvatar(avatarFile, userId);
     }
 }

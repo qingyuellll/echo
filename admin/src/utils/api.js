@@ -256,8 +256,8 @@ async function requestWithRetry(url, options = {}, retryCount = 0) {
     // 更新本地存储的 CSRF Token
     if (updatedCsrfToken) {
       try {
-        localStorage.setItem('csrf_token', updatedCsrfToken)
-        localStorage.setItem('csrf_token_time', Date.now().toString())
+        sessionStorage.setItem('csrf_token', updatedCsrfToken)
+        sessionStorage.setItem('csrf_token_time', Date.now().toString())
         console.log('[API] CSRF Token已更新:', updatedCsrfToken.substring(0, 8) + '...', '有效期为1小时')
       } catch (e) {
         console.warn('[API] CSRF Token保存失败:', e.message)
@@ -297,9 +297,11 @@ async function requestWithRetry(url, options = {}, retryCount = 0) {
  */
 async function handleHttpError(response, url, method, duration) {
   let errorMsg = `请求失败 (${response.status})`
+  let parsedErrorBody = null
 
   try {
     const err = await response.json()
+    parsedErrorBody = err
     // 错误字段优先级（与后端Result.errorMsg保持一致）：
     // 1. errorMsg - 后端业务异常标准字段
     // 2. message - Spring框架默认异常字段
@@ -318,6 +320,9 @@ async function handleHttpError(response, url, method, duration) {
         sessionStorage.removeItem('phone')
         sessionStorage.removeItem('user')
         sessionStorage.removeItem('login_time')
+        sessionStorage.removeItem('csrf_token')
+        sessionStorage.removeItem('csrf_token_time')
+        localStorage.removeItem('token')
 
         // 延迟跳转，让错误信息显示
         setTimeout(() => {
@@ -330,10 +335,12 @@ async function handleHttpError(response, url, method, duration) {
         errorMsg = '登录已过期，请重新登录'
         break
 
-      case 403:
-        errorMsg = '权限不足：您没有执行此操作的权限'
-        console.error('[API] 🚫 403 禁止访问:', url)
+      case 403: {
+        const errText = err.errorMsg || err.message || err.msg || ''
+        errorMsg = /csrf/i.test(errText) ? '请求安全校验(CSRF)未通过，请刷新页面重试' : '权限不足：您没有执行此操作的权限'
+        console.error('[API] 🚫 403 禁止访问:', url, errText || '')
         break
+      }
 
       case 404:
         errorMsg = '请求的资源不存在'
@@ -373,12 +380,8 @@ async function handleHttpError(response, url, method, duration) {
 
   logRequest(method, url, null, duration, false, new Error(errorMsg))
 
-  let errorBody
-  try {
-    errorBody = await response.clone().json()
-  } catch (_) {
-    errorBody = null
-  }
+  // 复用第一次已解析的响应体；body 流已被消费，不能再 response.clone().json()（必抛 Body unusable）
+  const errorBody = parsedErrorBody
 
   throw new HttpError(errorMsg, {
     url,
@@ -441,17 +444,23 @@ function generateRequestId() {
 /**
  * 🎫 获取CSRF Token（带过期检查）
  */
+// 迁移清理：旧版本 CSRF 存于 localStorage，避免跨标签串号，现统一存 sessionStorage
+try {
+  localStorage.removeItem('csrf_token')
+  localStorage.removeItem('csrf_token_time')
+} catch (_) { /* ignore */ }
+
 function getCsrfToken() {
   try {
-    const CSRF_TOKEN_EXPIRY = 3600000  // CSRF Token有效期为1小时（单位：毫秒）
-    const csrfToken = localStorage.getItem('csrf_token') || ''
-    const csrfTokenTime = parseInt(localStorage.getItem('csrf_token_time') || '0')
+    const CSRF_TOKEN_EXPIRY = 7200000  // 与后端 CsrfTokenUtil Token TTL 对齐（单位：毫秒）
+    const csrfToken = sessionStorage.getItem('csrf_token') || ''
+    const csrfTokenTime = parseInt(sessionStorage.getItem('csrf_token_time') || '0')
     const csrfTokenValid = csrfToken && (Date.now() - csrfTokenTime < CSRF_TOKEN_EXPIRY)
 
     if (csrfToken && !csrfTokenValid) {
       console.warn('[API] CSRF Token已过期，清除并等待服务端刷新')
-      localStorage.removeItem('csrf_token')
-      localStorage.removeItem('csrf_token_time')
+      sessionStorage.removeItem('csrf_token')
+      sessionStorage.removeItem('csrf_token_time')
       return ''
     }
 
@@ -549,8 +558,8 @@ export const api = {
 
         // 更新 CSRF Token（如果响应中有新的）
         if (result.csrfToken) {
-          localStorage.setItem('csrf_token', result.csrfToken)
-          localStorage.setItem('csrf_token_time', Date.now().toString())
+          sessionStorage.setItem('csrf_token', result.csrfToken)
+          sessionStorage.setItem('csrf_token_time', Date.now().toString())
           console.log('[API] CSRF Token已更新:', result.csrfToken.substring(0, 8) + '...')
         }
 
@@ -575,14 +584,22 @@ export const api = {
   },
 
   /**
+   * 获取登录图形验证码（连续失败后由服务端校验，答案一次性核销）
+   */
+  getCaptcha() {
+    return request('/admin/captcha')
+  },
+
+  /**
    * 密码登录
    * @param {string} phone - 手机号
    * @param {string} password - 密码
+   * @param {Object} [extra={}] - 附加字段（captchaId / captcha 等）
    */
-  login(phone, password) {
+  login(phone, password, extra = {}) {
     return request('/admin/login', {
       method: 'POST',
-      body: JSON.stringify({ phone, password })
+      body: JSON.stringify({ ...extra, phone, password })
     })
   },
 

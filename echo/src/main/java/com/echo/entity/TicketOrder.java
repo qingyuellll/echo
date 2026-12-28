@@ -181,22 +181,19 @@ public class TicketOrder implements Serializable {
     private String showName;
 
     /**
-     * 支付金额/总价——数据库字段 [标准字段]（已持久化）
-     * 含义：下单时的实际支付金额（快照价格，不受后续票种调价影响）
-     * 计算时机：创建订单时计算并保存
-     * 计算公式：quantity × Ticket.payValue
+     * 成交单价快照（单位：分，对应列 tb_ticket_order.pay_value）
+     * <p>
+     * 下单支付时由预订单冻结的单价写入，之后票种改价不影响历史订单展示与退款口径。
+     * 查询接口返回给前端的 payValue 为总价（单价 × 数量 - 积分抵扣），由业务层按快照计算填充。
      */
-    @TableField(exist = false)
-    @Schema(description = "支付总价(单位:分)，下单时的快照价格", example = "100000")
+    @Schema(description = "成交单价快照(单位:分)", example = "100000")
     private Long payValue;
 
     /**
-     * 实际价值——非数据库字段（运行时计算）
-     * 含义：下单时的原价总额（用于显示优惠幅度）
-     * 计算公式：quantity × Ticket.actualValue
+     * 原价单价快照（单位：分，对应列 tb_ticket_order.actual_value）
+     * 含义：下单时票种的原价（用于显示优惠幅度），与票种后续改价解耦
      */
-    @TableField(exist = false)
-    @Schema(description = "实际价值(单位:分)，下单时的快照原价", example = "160000")
+    @Schema(description = "原价单价快照(单位:分)", example = "160000")
     private Long actualValue;
 
     /**

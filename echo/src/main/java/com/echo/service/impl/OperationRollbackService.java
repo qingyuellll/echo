@@ -307,6 +307,9 @@ public class OperationRollbackService implements IOperationRollbackService {
      * 获取回滚操作类型
      */
     private String getRollbackOperation(String originalOperation) {
+        if (originalOperation == null) {
+            return null;
+        }
         return switch (originalOperation.toUpperCase()) {
             case "BATCH_ONLINE" -> "BATCH_OFFLINE";   // 上架 → 下架
             case "BATCH_OFFLINE" -> "BATCH_ONLINE";    // 下架 → 上架
@@ -322,6 +325,10 @@ public class OperationRollbackService implements IOperationRollbackService {
             String originalOperation,
             String targetType) {
 
+        if (targetType == null) {
+            log.warn("[回滚] 目标类型为空 - id:{}", id);
+            return false;
+        }
         return switch (targetType.toLowerCase()) {
             case "show" -> rollbackShowOperation(id, originalOperation);
             case "ticket" -> rollbackTicketOperation(id, originalOperation);
@@ -466,19 +473,22 @@ public class OperationRollbackService implements IOperationRollbackService {
             // 1. 清理演出详情缓存
             redisTemplate.delete(com.echo.utils.RedisConstants.CACHE_SHOW_KEY + showId);
 
-            // 2. 清理GEO地理位置索引（如果存在）
+            // 2. 清理GEO地理位置索引（索引按演出类型分桶，与写入/查询使用同一个 Key）
             try {
-                redisTemplate.opsForGeo().remove(
-                        com.echo.utils.RedisConstants.SHOW_GEO_KEY,
-                        showId.toString()
-                );
-                log.debug("[回滚-清缓存] GEO索引已移除 - showId:{}", showId);
+                Show show = showService.getById(showId);
+                if (show != null && show.getTypeId() != null) {
+                    redisTemplate.opsForGeo().remove(
+                            com.echo.utils.RedisConstants.SHOW_GEO_KEY + show.getTypeId(),
+                            showId.toString()
+                    );
+                    log.debug("[回滚-清缓存] GEO索引已移除 - showId:{}, typeId:{}", showId, show.getTypeId());
+                }
             } catch (Exception geoEx) {
                 log.warn("[回滚-清缓存] GEO移除失败（非关键） - showId:{}, error:{}", showId, geoEx.getMessage());
             }
 
-            // 3. 清理演出关注者列表缓存
-            redisTemplate.delete(com.echo.utils.RedisConstants.SHOW_FOLLOWERS_KEY + showId);
+            // 3. show:followers:{showId} 是关注者全量镜像（开售通知依赖它），不是可丢弃的缓存，
+            //    这里不做删除，避免回滚操作把关注关系数据删掉
 
             log.info("[回滚-清缓存] 演出相关缓存已清理 - showId:{}", showId);
 

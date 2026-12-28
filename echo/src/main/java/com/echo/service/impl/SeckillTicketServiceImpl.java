@@ -156,8 +156,9 @@ public class SeckillTicketServiceImpl extends ServiceImpl<SeckillTicketMapper, S
 
     /**
      * 预热所有秒杀票到Redis（系统启动时调用）
-     *
-     * 改进：使用动态TTL而非固定24h
+     * <p>
+     * 逐个委托给 {@link #preloadSeckillStock(Long)}：库存键用 SETNX 建立、已存在时只续期不覆盖，
+     * 订单集合同步初始化。重启发生在秒杀进行中时，Redis 中已被扣减的计数不会被 DB 旧值刷回。
      */
     public void preloadAllSeckillTickets() {
         try {
@@ -170,20 +171,14 @@ public class SeckillTicketServiceImpl extends ServiceImpl<SeckillTicketMapper, S
 
             int successCount = 0;
             for (SeckillTicket ticket : allTickets) {
-                if (ticket.getStock() != null && ticket.getStock() > 0) {
-                    long dynamicTtlHours = calculateDynamicTtl(ticket);
-                    String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticket.getTicketId();
-                    stringRedisTemplate.opsForValue().set(
-                        stockKey,
-                        ticket.getStock().toString(),
-                        dynamicTtlHours,
-                        TimeUnit.HOURS
-                    );
+                if (ticket.getTicketId() != null && ticket.getStock() != null && ticket.getStock() > 0) {
+                    preloadSeckillStock(ticket.getTicketId());
                     successCount++;
                 }
             }
 
-            log.info("[批量预热完成] 总计:{}个秒杀票，成功预热:{}个（均使用动态TTL）", allTickets.size(), successCount);
+            log.info("[批量预热完成] 总计:{}个秒杀票，已处理:{}个（SETNX 原子预热，不覆盖已扣减计数）",
+                    allTickets.size(), successCount);
 
         } catch (Exception e) {
             log.error("[批量预热失败] error:{}", e.getMessage(), e);
@@ -221,11 +216,12 @@ public class SeckillTicketServiceImpl extends ServiceImpl<SeckillTicketMapper, S
             if (seckillTicket != null) {
                 // 只有当DB中的库存与新值不同时才更新（避免无效写操作）
                 if (!newStock.equals(seckillTicket.getStock())) {
+                    Integer oldStock = seckillTicket.getStock();
                     seckillTicket.setStock(newStock);
                     boolean dbUpdated = this.updateById(seckillTicket);
                     if (dbUpdated) {
                         log.info("[刷新库存-DB更新成功] ticketId:{}, 旧库存:{} → 新库存:{}",
-                                ticketId, seckillTicket.getStock(), newStock);
+                                ticketId, oldStock, newStock);
                     } else {
                         log.error("[刷新库存-DB更新失败] ticketId:{}, newStock:{}", ticketId, newStock);
                         return;  // DB更新失败则不更新Redis，保持一致

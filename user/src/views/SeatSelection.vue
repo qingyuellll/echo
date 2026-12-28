@@ -338,7 +338,26 @@ async function handleBeforeUnload(event: BeforeUnloadEvent): Promise<void> {
   }
 
   console.log('[SeatSelection] 验证点3: beforeunload 即将发送 release 请求！orderCreatedSuccessfully =', orderCreatedSuccessfully)
-  navigator.sendBeacon('/api/ticket/batch-release', new Blob([payload], { type: 'application/json' }))
+  // sendBeacon 无法携带 Authorization / X-CSRF-Token，后端会直接 401；
+  // 改用 fetch(keepalive) 携带与普通请求一致的鉴权头，确保页面卸载时释放请求能通过拦截器
+  const token = sessionStorage.getItem('token')
+  if (token) {
+    const csrfToken = sessionStorage.getItem('csrfToken') || ''
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${token}`
+    }
+    if (csrfToken) {
+      headers['X-CSRF-Token'] = csrfToken
+    }
+    const baseUrl = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) || '/api'
+    fetch(`${baseUrl}/ticket/batch-release`, {
+      method: 'POST',
+      headers,
+      body: payload,
+      keepalive: true
+    }).catch(() => {})
+  }
 
   event.preventDefault()
   event.returnValue = ''  // 触发浏览器确认对话框
@@ -428,9 +447,9 @@ onUnmounted(() => {
       <!-- 座位选择器 -->
       <div class="seat-picker-container">
         <SeatPicker
-          :ticket-id="ticketId"
-          :max-select="quantity || 10"
-          :is-seckill="ticket?.type === 1"
+          :ticketId="ticketId"
+          :maxSelect="quantity || 10"
+          :isSeckill="ticket?.type === 1"
           @select="handleSeatSelect"
           @ticket-offline="handleTicketOffline"
         />

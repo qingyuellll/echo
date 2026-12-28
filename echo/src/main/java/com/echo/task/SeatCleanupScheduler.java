@@ -146,8 +146,9 @@ public class SeatCleanupScheduler {
             Boolean hasLock = stringRedisTemplate.hasKey(lockKey);
             return Boolean.TRUE.equals(hasLock);
         } catch (Exception e) {
-            log.warn("[座位清理] 检查Redis锁异常，假设锁已失效 - lockKey:{}, error:{}", lockKey, e.getMessage());
-            return false;
+            // Redis 异常时保守保留座位（fail-safe），不能当成“锁已失效”批量释放正常锁座
+            log.warn("[座位清理] 检查Redis锁异常，保守跳过本次释放 - lockKey:{}, error:{}", lockKey, e.getMessage());
+            return true;
         }
     }
 
@@ -212,7 +213,8 @@ public class SeatCleanupScheduler {
      * <p>
      * 查询条件：
      * - status = 1（已锁定）
-     * - order_id IS NULL（未建单/未支付）
+     * - order_id IS NULL（未建单）
+     * - pre_order_id IS NULL（选座中，未绑定任何预订单；已绑定预订单的座位由预订单取消/超时链路负责释放）
      * - LIMIT {MAX_BATCH_SIZE}（防止单次处理过多）
      *
      * @return 候选座位列表(可能为空)
@@ -221,6 +223,7 @@ public class SeatCleanupScheduler {
         var queryWrapper = new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<Seat>();
         queryWrapper.eq("status", SEAT_STATUS_LOCKED)
                 .isNull("order_id")
+                .isNull("pre_order_id")
                 .last("LIMIT " + MAX_BATCH_SIZE);
 
         return seatService.list(queryWrapper);
@@ -271,6 +274,12 @@ public class SeatCleanupScheduler {
                 .set("status", SEAT_STATUS_FREE)
                 .set("order_id", null)
                 .set("pre_order_id", null);
+        // CAS 必须携带快照时的 pre_order_id（含 NULL 快照），防止快照读取后被新预订单占用而误释放（ABA）
+        if (seat.getPreOrderId() != null) {
+            updateWrapper.eq("pre_order_id", seat.getPreOrderId());
+        } else {
+            updateWrapper.isNull("pre_order_id");
+        }
         return updateWrapper;
     }
 

@@ -1417,7 +1417,7 @@ export default {
 
         // 方式3: 尝试从token解析（仅对标准JWT格式有效）
         // ⚠️ F-E修复：roleLevel=0 表示超级管理员（与后端 AppMessages.ROLE_LEVEL_SUPER_ADMIN 一致）
-        const token = sessionStorage.getItem('token') || localStorage.getItem('token')
+        const token = sessionStorage.getItem('token')
         if (token && token.includes('.')) {
           try {
             const parts = token.split('.')
@@ -2390,6 +2390,9 @@ HTTP状态码：${err.response?.status || 'N/A'}
       // 编辑：保持数据库当前状态，避免编辑下架票种时被意外上架
       data.status = form.scheduledPublishTime ? 0 : (showEdit.value ? (form.status ?? 1) : 1)
 
+      // 选座区域配置在 try 内生成、超时重试的 catch 分支复用，声明放在 try 之外
+      let areasToGenerate = []
+
       try {
         console.log('提交票种表单, 数据:', data)
 
@@ -2404,8 +2407,6 @@ HTTP状态码：${err.response?.status || 'N/A'}
 
           if (form.hasSeats === true) {
             console.log('[新建票种] 🔥 使用事务性接口创建票种+座位（原子操作）')
-
-            let areasToGenerate = []
 
             if (form.selectedTemplate !== '' && getCurrentTemplate.value) {
               areasToGenerate = getCurrentTemplate.value.areas.map(area => ({

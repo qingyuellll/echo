@@ -22,6 +22,7 @@ import com.echo.service.*;
 import com.echo.service.strategy.SeatStrategy;
 import com.echo.service.strategy.SeatStrategyFactory;
 import com.echo.utils.MqConstants;
+import com.echo.utils.OrderUtils;
 import com.echo.utils.RedisConstants;
 import com.echo.utils.RedisWorker;
 import com.echo.utils.SimpleRedisLock;
@@ -38,6 +39,8 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import javax.annotation.PostConstruct;
 import javax.annotation.Resource;
@@ -91,6 +94,15 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
     private com.echo.monitor.OrderMetricsService orderMetricsService;
 
     @Resource
+    private com.echo.component.order.OrderQueryService orderQueryService;
+
+    @Resource
+    private com.echo.component.order.OrderVerificationService orderVerificationService;
+
+    @Resource
+    private com.echo.component.order.OrderNotificationSender orderNotificationSender;
+
+    @Resource
     private DefaultRedisScript<Long> seckillScript;
 
     /** 秒杀幂等门闸脚本：请求级三态占位（PROCESSING/SUCCESS/FAILED），setIfAbsent原子占位 */
@@ -99,6 +111,9 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
 
     @Resource
     private DefaultRedisScript<Long> seckillRollbackScript;
+
+    @Resource
+    private DefaultRedisScript<Long> seckillRollbackIdempotentScript;
 
     @Resource
     private DefaultRedisScript<Long> rateLimitScript;  // S8修复：原子性限流脚本
@@ -138,6 +153,9 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
     private DefaultRedisScript<Long> seckillRefundScript;
 
     @Resource
+    private DefaultRedisScript<Long> seckillRefundIdempotentScript;
+
+    @Resource
     private IPreOrderService preOrderService;
 
     @Resource
@@ -150,9 +168,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
     private org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor compensationExecutor;
 
     private static final String VERIFY_CODE_KEY = "verify:code:";
-    private static final String VERIFY_USED_KEY = "verify:used:";  // ✅ 新增：记录每张票的核销状态
 
-    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     @PostConstruct
     public void init() {
@@ -1309,193 +1325,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
      */
     @Override
     public Result<?> getOrderById(String orderId) {
-        log.info("[查询订单] 开始查询订单详情，orderId:{}, 类型:{}", orderId, orderId.getClass().getName());
-
-        UserDTO user = UserHolder.getUser();
-        if (user == null) {
-            log.warn("[查询拒绝] 用户未登录");
-            return Result.fail(AppMessages.PERMISSION_USER_LOGIN_REQUIRED);
-        }
-
-        log.info("[查询订单] 当前用户ID:{}, 查询订单ID:{}", user.getId(), orderId);
-
-        if (orderId.startsWith("TEMP_")) {
-            return queryPendingOrderFromCache(orderId, user.getId());
-        }
-
-        Long numericOrderId;
-        try {
-            numericOrderId = Long.parseLong(orderId);
-        } catch (NumberFormatException e) {
-            log.error("[查询订单] 订单ID格式错误，既不是TEMP_前缀也不是数字，orderId:{}", orderId);
-            return Result.fail(AppMessages.ORDER_NOT_EXIST_OR_EXPIRED);
-        }
-
-        TicketOrder order = getById(numericOrderId);
-        log.info("[查询订单] 数据库查询结果:{}", order != null ? "找到订单" : "订单不存在");
-
-        if (order == null) {
-            String pendingKey = RedisConstants.PENDING_SECKILL_ORDER + numericOrderId;
-            log.info("[查询订单] 尝试从Redis缓存查询，key:{}", pendingKey);
-
-            try {
-                Boolean keyExists = stringRedisTemplate.hasKey(pendingKey);
-                log.info("[查询订单] Redis key是否存在:{}", keyExists);
-
-                String cachedJson = stringRedisTemplate.opsForValue().get(pendingKey);
-                log.info("[查询订单] Redis缓存内容:{}，长度:{}",
-                    cachedJson != null ? "有数据" : "为空/不存在",
-                    cachedJson != null ? cachedJson.length() : 0);
-
-                if (cachedJson != null && !cachedJson.isEmpty()) {
-                    log.info("[查询订单] 从Redis缓存找到待处理秒杀订单，orderId:{}", orderId);
-                    log.info("[查询订单] 缓存原始JSON:{}", cachedJson);
-
-                    Map<String, Object> cachedOrder = com.alibaba.fastjson.JSON.parseObject(cachedJson, Map.class);
-
-                    Long cachedUserId = ((Number) cachedOrder.get("userId")).longValue();
-                    if (!cachedUserId.equals(user.getId())) {
-                        log.warn("[查询拒绝] 无权查看他人订单（缓存），orderId:{}", orderId);
-                        return Result.fail(AppMessages.ORDER_NO_PERMISSION);
-                    }
-
-                    Long ticketId = ((Number) cachedOrder.get("ticketId")).longValue();
-                    Ticket ticket = ticketService.getById(ticketId);
-
-                    Map<String, Object> orderDetail = new HashMap<>();
-                    orderDetail.put("id", orderId);
-                    orderDetail.put("userId", cachedUserId);
-                    orderDetail.put("ticketId", ticketId);
-                    Integer cachedStatus = cachedOrder.get("status") != null ?
-                            ((Number) cachedOrder.get("status")).intValue() : 1;
-                    orderDetail.put("status", cachedStatus);
-                    orderDetail.put("createTime", cachedOrder.get("createTime"));
-                    orderDetail.put("pending", true);
-
-                    if (ticket != null) {
-                        orderDetail.put("ticketTitle", ticket.getTitle());
-                        // 计算总金额（单价 × 数量）
-                        int quantity = cachedOrder.get("quantity") != null ?
-                                ((Number) cachedOrder.get("quantity")).intValue() : 1;
-                        long unitPrice = ticket.getPayValue() != null ? ticket.getPayValue() : 0L;
-                        long totalPrice = unitPrice * quantity;
-                        orderDetail.put("quantity", quantity);
-                        orderDetail.put("unitPrice", unitPrice);
-                        orderDetail.put("payValue", totalPrice);
-                    }
-
-                    log.info("[查询成功（缓存）] orderId:{}, 状态:待支付（MQ处理中）", orderId);
-                    return Result.ok(orderDetail);
-                }
-            } catch (Exception e) {
-                log.warn("[查询订单] Redis缓存读取失败，继续查询数据库，error:{}", e.getMessage());
-            }
-
-            log.warn("[查询失败] 订单不存在（缓存也未找到），orderId:{}", orderId);
-
-            log.info("[查询订单] 订单可能正在MQ处理中，返回'处理中'状态，建议前端1-2秒后重试");
-
-            Map<String, Object> pendingResult = new HashMap<>();
-            pendingResult.put("id", orderId);
-            pendingResult.put("status", 0);  // 0=待支付/处理中
-            pendingResult.put("message", "订单正在处理中，请稍后刷新查看");
-            pendingResult.put("retryAfter", 1000);  // 建议前端1秒后重试
-
-            return Result.ok(pendingResult);
-        }
-
-        if (!order.getUserId().equals(user.getId())) {
-            log.warn("[查询拒绝] 无权查看他人订单，orderId:{}, userId:{}", orderId, user.getId());
-            return Result.fail(AppMessages.ORDER_NO_PERMISSION);
-        }
-
-        Ticket ticket = ticketService.getById(order.getTicketId());
-        if (ticket != null) {
-            java.util.Map<String, Object> orderDetail = new java.util.HashMap<>();
-            orderDetail.put("id", order.getId());
-            orderDetail.put("userId", order.getUserId());
-            orderDetail.put("ticketId", order.getTicketId());
-            orderDetail.put("status", order.getStatus());
-            orderDetail.put("createTime", order.getCreateTime());
-            orderDetail.put("payTime", order.getPayTime());
-            orderDetail.put("ticketTitle", ticket.getTitle());
-
-            // 计算总金额（单价 × 数量）
-            int quantity = order.getQuantity() != null ? order.getQuantity() : 1;
-            long unitPrice = ticket.getPayValue() != null ? ticket.getPayValue() : 0L;
-            long totalPrice = unitPrice * quantity;
-            orderDetail.put("quantity", quantity);
-            orderDetail.put("unitPrice", unitPrice);
-            orderDetail.put("payValue", totalPrice);
-
-            // [核销] 核销码返回逻辑（含自动修复）
-            if (OrderStatus.isPostPayment(order.getStatus())) {
-                if (order.getVerificationCode() != null && !order.getVerificationCode().isEmpty()) {
-                    // 正常情况：有核销码，直接返回
-                    orderDetail.put("verificationCode", order.getVerificationCode());
-                    log.info("[查询订单] [成功] 返回核销码 - orderId:{}, code:{}", orderId, order.getVerificationCode());
-                } else {
-                    // 异常情况：已支付但无核销码，自动生成并保存
-                    log.warn("[查询订单] [警告] 订单已支付但无核销码，开始自动修复 - orderId:{}, status:{}", orderId, order.getStatus());
-                    try {
-                        String newCode = generateVerificationCode();
-                        order.setVerificationCode(newCode);
-                        boolean updateSuccess = updateById(order);
-
-                        if (updateSuccess) {
-                            // 同时写入Redis（单票订单默认ticketIndex=0）
-                            stringRedisTemplate.opsForValue().set(
-                                VERIFY_CODE_KEY + newCode,
-                                orderId + ":0",
-                                30,
-                                TimeUnit.DAYS
-                            );
-                            orderDetail.put("verificationCode", newCode);
-                            log.info("[查询订单] [成功] 自动修复成功 - orderId:{}, 新核销码:{}", orderId, newCode);
-                        } else {
-                            log.error("[查询订单] [失败] 自动修复失败（数据库保存失败） - orderId:{}", orderId);
-                        }
-                    } catch (Exception e) {
-                        log.error("[查询订单] [异常] 自动修复异常 - orderId:{}, error:{}", orderId, e.getMessage(), e);
-                    }
-                }
-            }
-
-            // 查询订单关联的座位信息
-            Ticket ticketForSeat = ticketService.getById(order.getTicketId());
-            if (ticketForSeat != null && ticketForSeat.getHasSeats() != null && ticketForSeat.getHasSeats()) {
-                try {
-                    com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<com.echo.entity.Seat> seatQueryForDetail =
-                        new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<>();
-                    seatQueryForDetail.eq("order_id", order.getId());
-                    java.util.List<com.echo.entity.Seat> seatsForOrder = seatService.list(seatQueryForDetail);
-
-                    if (!seatsForOrder.isEmpty()) {
-                        java.util.List<java.util.Map<String, Object>> seatInfoListForDetail = new java.util.ArrayList<>();
-                        for (com.echo.entity.Seat seat : seatsForOrder) {
-                            java.util.Map<String, Object> seatInfo = new java.util.HashMap<>();
-                            seatInfo.put("id", seat.getId());
-                            seatInfo.put("area", seat.getArea());
-                            seatInfo.put("rowNum", seat.getRowNum());
-                            seatInfo.put("colNum", seat.getColNum());
-                            seatInfo.put("seatLabel", getSeatLabel(seat));
-                            seatInfoListForDetail.add(seatInfo);
-                        }
-                        orderDetail.put("seatInfoList", seatInfoListForDetail);
-                        log.debug("[查询订单详情] orderId:{}, 座位数量:{}", orderId, seatsForOrder.size());
-                    }
-                } catch (Exception e) {
-                    log.warn("[查询订单详情] 查询座位信息失败，orderId:{}, error:{}", orderId, e.getMessage());
-                }
-            }
-
-            log.info("[查询成功] orderId:{}, 状态:{}, 数量:{}, 总价:{}",
-                    orderId, order.getStatus(), quantity, totalPrice);
-            return Result.ok(orderDetail);
-        }
-
-        log.info("[查询成功] orderId:{}, 状态:{}", order.getStatus());
-        return Result.ok(order);
+        return orderQueryService.getOrderById(orderId);
     }
 
     /**
@@ -1658,11 +1488,13 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         preOrderService.save(preOrder);
 
         for (Long seatId : seatIds) {
+            // 座位状态机：0 空闲 -> 1 已锁定（Redis 选座锁持有者）-> 1 且 pre_order_id 非空（预订单占用）
+            // 这里做 CAS：仅当座位仍为锁定态且尚未被任何预订单占用时才绑定本次预订单，防并发重复占用
             boolean updated = seatService.update()
-                    .set("status", 1)
                     .set("pre_order_id", tempId)
                     .eq("id", seatId)
-                    .in("status", 0, 1)
+                    .eq("status", 1)
+                    .isNull("pre_order_id")
                     .update();
 
             if (!updated) {
@@ -1858,37 +1690,6 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         return Result.fail(msg);
     }
 
-    /**
-     * 生成座位标签（如：A区-3排-5座）
-     */
-    private String getSeatLabel(com.echo.entity.Seat seat) {
-        if (seat == null) return "未知座位";
-
-        StringBuilder label = new StringBuilder();
-
-        // 区域
-        if (seat.getArea() != null && !seat.getArea().isEmpty()) {
-            label.append(seat.getArea()).append("-");
-        }
-
-        // 排号（转换为字母）
-        if (seat.getRowNum() != null && seat.getRowNum() > 0) {
-            int rowNum = seat.getRowNum();
-            if (rowNum <= 26) {
-                label.append((char)(64 + rowNum)).append("排-");
-            } else {
-                label.append(rowNum).append("排-");
-            }
-        }
-
-        // 座位号
-        if (seat.getColNum() != null && seat.getColNum() > 0) {
-            label.append(seat.getColNum()).append("座");
-        }
-
-        return !label.isEmpty() ? label.toString() : "座位#" + seat.getId();
-    }
-
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Result<?> payOrder(String tempId, Integer usePoints) {
@@ -2077,32 +1878,43 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             userInfoService.save(userInfo);
             log.info("[积分] 支付成功赠送10积分，userId:{}, 当前积分:10（新用户）", userId);
         } else {
+            // 原子条件扣减：余额不足或并发扣减时影响0行，必须抛异常回滚整个支付事务
             boolean creditsUpdated = userInfoService.update()
                     .setSql("credits = GREATEST(credits - " + pointsToUse + ", 0) + " + com.echo.utils.BusinessConstants.POINTS_PAYMENT_REWARD_VALUE)
                     .eq("user_id", userId)
+                    .ge(pointsToUse > 0, "credits", pointsToUse)
                     .update();
+            if (!creditsUpdated) {
+                log.warn("[积分] 积分扣减失败(并发扣减或余额不足)，回滚支付，userId:{}, pointsToUse:{}", userId, pointsToUse);
+                throw new BusinessException("积分余额不足或账户状态异常，请刷新后重试",
+                        org.springframework.http.HttpStatus.BAD_REQUEST);
+            }
             int newCredits = (currentPoints - pointsToUse < 0 ? 0 : currentPoints - pointsToUse) + 10;
             log.info("[积分] 支付成功赠送10积分，使用{}积分，userId:{}, 当前积分(估算):{}, updated:{}", pointsToUse, userId, newCredits, creditsUpdated);
         }
 
         // ========== 非关键路径：独立 try-catch，失败不回滚事务 ==========
+        // 核销码、通知、领域事件、缓存失效统一在事务提交后执行：
+        // 事务中途回滚时不会留下指向未落库订单的核销码，也不会发出"已支付"通知/事件
 
         String primaryVerificationCode = subOrders.get(0).getVerificationCode();
 
-        try {
-            for (int i = 0; i < subOrders.size(); i++) {
-                TicketOrder subOrder = subOrders.get(i);
-                stringRedisTemplate.opsForValue().set(
-                        VERIFY_CODE_KEY + subOrder.getVerificationCode(),
-                        String.valueOf(subOrder.getId()) + ":" + i,
-                        30,
-                        java.util.concurrent.TimeUnit.DAYS
-                );
+        runAfterCommit(() -> {
+            try {
+                for (int i = 0; i < subOrders.size(); i++) {
+                    TicketOrder subOrder = subOrders.get(i);
+                    stringRedisTemplate.opsForValue().set(
+                            VERIFY_CODE_KEY + subOrder.getVerificationCode(),
+                            String.valueOf(subOrder.getId()) + ":" + i,
+                            30,
+                            java.util.concurrent.TimeUnit.DAYS
+                    );
+                }
+                log.info("[核销码写入完成] tempId:{}, 共{}个核销码", tempId, subOrders.size());
+            } catch (Exception e) {
+                log.error("[核销码写入失败] 不阻塞主流程 - tempId:{}, error:{}", tempId, e.getMessage());
             }
-            log.info("[核销码写入完成] tempId:{}, 共{}个核销码", tempId, subOrders.size());
-        } catch (Exception e) {
-            log.error("[核销码写入失败] 不阻塞主流程 - tempId:{}, error:{}", tempId, e.getMessage());
-        }
+        });
 
         try {
             OperationLog payLog = new OperationLog();
@@ -2114,40 +1926,48 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             payLog.setOperationDetail(String.format("预订单 %s 支付成功，票种：%s（共%d张），积分抵扣：%d分",
                     tempId, ticket.getTitle(), subOrders.size(), discountAmount));
             payLog.setResultStatus(OperationResultStatus.SUCCESS);
-            payLog.setIpAddress(getClientIp());
+            payLog.setIpAddress(com.echo.utils.WebRequestUtils.getClientIp());
             operationLogService.save(payLog);
             log.info("[操作日志] 支付操作已记录 - tempId:{}", tempId);
         } catch (Exception e) {
             log.warn("[操作日志] 记录支付操作失败（不影响主流程） - tempId:{}, error:{}", tempId, e.getMessage());
         }
 
-        try {
-            sendNotification(userId, NotificationType.PAYMENT_SUCCESS, NOTIFICATION_PAY_SUCCESS_TITLE,
-                    NOTIFICATION_PAY_SUCCESS_CONTENT + primaryVerificationCode + "（共" + subOrders.size() + "张）",
-                    subOrders.get(0).getId());
-        } catch (Exception e) {
-            log.warn("[通知] 发送支付成功通知失败（不影响主流程） - userId:{}, error:{}", userId, e.getMessage());
-        }
+        runAfterCommit(() -> {
+            try {
+                orderNotificationSender.send(userId, NotificationType.PAYMENT_SUCCESS, NOTIFICATION_PAY_SUCCESS_TITLE,
+                        NOTIFICATION_PAY_SUCCESS_CONTENT + primaryVerificationCode + "（共" + subOrders.size() + "张）",
+                        subOrders.get(0).getId());
+            } catch (Exception e) {
+                log.warn("[通知] 发送支付成功通知失败（不影响主流程） - userId:{}, error:{}", userId, e.getMessage());
+            }
+        });
 
-        try {
-            String primaryOrderId = String.valueOf(subOrders.get(0).getId());
-            com.echo.event.OrderStatusChangeEvent payEvent = com.echo.event.OrderStatusChangeEvent.payEvent(
-                    primaryOrderId, userId, preOrder.getTicketId(), preOrder.getShowId(), 0,
-                    com.echo.dto.OrderStatusDTO.PAID(),
-                    "支付成功，quantity=" + subOrders.size()
-            );
-            applicationEventPublisher.publishEvent(payEvent);
-            log.info("[支付成功] 已发布 OrderPaidEvent - orderId:{}, ticketId:{}, showId:{}, quantity:{}",
-                    primaryOrderId, preOrder.getTicketId(), preOrder.getShowId(), subOrders.size());
-        } catch (Exception e) {
-            log.warn("[事件] 发布 OrderPaidEvent 失败（不影响主流程） - tempId:{}, error:{}", tempId, e.getMessage());
-        }
+        runAfterCommit(() -> {
+            try {
+                String primaryOrderId = String.valueOf(subOrders.get(0).getId());
+                com.echo.event.OrderStatusChangeEvent payEvent = com.echo.event.OrderStatusChangeEvent.payEvent(
+                        primaryOrderId, userId, preOrder.getTicketId(), preOrder.getShowId(), 0,
+                        com.echo.dto.OrderStatusDTO.PAID(),
+                        "支付成功，quantity=" + subOrders.size()
+                );
+                applicationEventPublisher.publishEvent(payEvent);
+                log.info("[支付成功] 已发布 OrderPaidEvent - orderId:{}, ticketId:{}, showId:{}, quantity:{}",
+                        primaryOrderId, preOrder.getTicketId(), preOrder.getShowId(), subOrders.size());
+            } catch (Exception e) {
+                log.warn("[事件] 发布 OrderPaidEvent 失败（不影响主流程） - tempId:{}, error:{}", tempId, e.getMessage());
+            }
+        });
 
-        try {
-            stringRedisTemplate.delete(RedisConstants.CACHE_USER_INFO_KEY + userId);
-        } catch (Exception cacheEx) {
-            log.warn("[积分] 清理用户信息缓存失败（不影响主流程）- userId:{}, error:{}", userId, cacheEx.getMessage());
-        }
+        runAfterCommit(() -> {
+            try {
+                stringRedisTemplate.delete(java.util.Arrays.asList(
+                        RedisConstants.CACHE_USER_INFO_KEY + userId,
+                        RedisConstants.CACHE_POINTS_BALANCE_KEY + userId));
+            } catch (Exception cacheEx) {
+                log.warn("[积分] 清理用户信息缓存失败（不影响主流程）- userId:{}, error:{}", userId, cacheEx.getMessage());
+            }
+        });
 
         Map<String, Object> result = new HashMap<>();
         result.put("tempId", tempId);
@@ -2157,134 +1977,14 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         result.put("message", "支付成功！");
 
         log.info("[模拟支付成功] 全部流程完成 - tempId:{}, 子订单数:{}, 核销码:{}",
-                tempId, subOrders.size(), primaryVerificationCode);
+                tempId, subOrders.size(), OrderUtils.maskCode(primaryVerificationCode));
 
         return Result.ok(result);
     }
 
     @Override
     public Result<?> queryMyOrders(Integer status, Integer current, Integer size) {
-        UserDTO user = UserHolder.getUser();
-        if (user == null) {
-            return Result.fail(AppMessages.PERMISSION_USER_LOGIN_REQUIRED);
-        }
-        Long userId = user.getId();
-
-        int pageSize = (size != null && size > 0) ? size : 10;
-        Page<TicketOrder> page = query()
-                .eq("user_id", userId)
-                .eq(status != null && status >= 0, "status", status)
-                .orderByDesc("create_time")
-                .page(new Page<>(current != null ? current : 1, pageSize));
-
-        List<TicketOrder> records = page.getRecords();
-        if (records.isEmpty()) {
-            return Result.ok(page);
-        }
-
-        List<Long> ticketIds = records.stream()
-                .map(TicketOrder::getTicketId)
-                .toList();
-        Map<Long, Ticket> ticketMap = ticketService.listByIds(ticketIds).stream()
-                .collect(Collectors.toMap(Ticket::getId, Function.identity()));
-
-        List<Long> showIds = ticketMap.values().stream()
-                .map(Ticket::getShowId)
-                .filter(Objects::nonNull)
-                .distinct()
-                .toList();
-        Map<Long, Show> showMap = showIds.isEmpty() ? Collections.emptyMap()
-                : showService.listByIds(showIds).stream()
-                        .collect(Collectors.toMap(Show::getId, Function.identity()));
-
-        User currentUser = userService.getById(userId);
-        String userName = currentUser != null ? currentUser.getNickName() : null;
-
-        for (TicketOrder order : records) {
-            order.setUserName(userName);
-
-            Ticket ticket = ticketMap.get(order.getTicketId());
-            if (ticket != null) {
-                order.setTicketTitle(ticket.getTitle());
-                order.setShowId(ticket.getShowId());
-
-                // 计算实际支付总价（单价 × 数量）
-                int quantity = order.getQuantity() != null ? order.getQuantity() : 1;
-                long unitPrice = ticket.getPayValue() != null ? ticket.getPayValue() : 0L;
-                long totalPrice = unitPrice * quantity;
-
-                order.setPayValue(totalPrice);
-                order.setActualValue(ticket.getActualValue());
-
-                Show show = showMap.get(ticket.getShowId());
-                if (show != null) {
-                    order.setShowName(show.getName());
-                }
-
-                // 查询订单关联的座位信息
-                if (ticket.getHasSeats() != null && ticket.getHasSeats()) {
-                    try {
-                        com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<com.echo.entity.Seat> seatQuery =
-                            new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<>();
-                        seatQuery.eq("order_id", order.getId());
-                        java.util.List<com.echo.entity.Seat> orderSeats = seatService.list(seatQuery);
-
-                        if (!orderSeats.isEmpty()) {
-                            // 将座位信息转换为可序列化的格式
-                            java.util.List<java.util.Map<String, Object>> seatInfoList = new java.util.ArrayList<>();
-                            for (com.echo.entity.Seat seat : orderSeats) {
-                                java.util.Map<String, Object> seatInfo = new java.util.HashMap<>();
-                                seatInfo.put("id", seat.getId());
-                                seatInfo.put("area", seat.getArea());
-                                seatInfo.put("rowNum", seat.getRowNum());
-                                seatInfo.put("colNum", seat.getColNum());
-                                seatInfo.put("seatLabel", getSeatLabel(seat));
-                                seatInfoList.add(seatInfo);
-                            }
-                            // 设置到订单对象的扩展字段
-                            order.setSeatInfoList(seatInfoList);
-                            log.debug("[订单列表] orderId:{}, 座位数量:{}", order.getId(), orderSeats.size());
-                        }
-                    } catch (Exception e) {
-                        log.warn("[订单列表] 查询座位信息失败，orderId:{}, error:{}", order.getId(), e.getMessage());
-                    }
-                }
-
-                log.debug("[订单列表] orderId:{}, quantity:{}, unitPrice:, totalPrice:{}",
-                        order.getId(), quantity, unitPrice, totalPrice);
-
-                // [核销] 核销码处理（含自动修复）
-                if (OrderStatus.isPostPayment(order.getStatus())) {
-                    if (order.getVerificationCode() == null || order.getVerificationCode().isEmpty()) {
-                        // 订单已支付但无核销码，自动生成并保存
-                        log.warn("[订单列表] [警告] 订单已支付但无核销码，开始自动修复 - orderId:{}", order.getId());
-                        try {
-                            String newCode = generateVerificationCode();
-                            order.setVerificationCode(newCode);
-                            boolean updateSuccess = updateById(order);
-
-                            if (updateSuccess) {
-                                // 单票订单默认ticketIndex=0，多票订单需要特殊处理
-                                stringRedisTemplate.opsForValue().set(
-                                    VERIFY_CODE_KEY + newCode,
-                                    order.getId().toString() + ":0",
-                                    30,
-                                    TimeUnit.DAYS
-                                );
-                                log.info("[订单列表] [成功] 自动修复成功 - orderId:{}, 新核销码:{}", order.getId(), newCode);
-                            }
-                        } catch (Exception e) {
-                            log.error("[订单列表] [失败] 自动修复失败 - orderId:{}, error:{}", order.getId(), e.getMessage());
-                        }
-                    } else {
-                        log.debug("[订单列表] 核销码 - orderId:{}, code:{}", order.getId(), order.getVerificationCode());
-                    }
-                }
-            }
-        }
-
-        page.setRecords(records);
-        return Result.ok(page);
+        return orderQueryService.queryMyOrders(status, current, size);
     }
 
     /**
@@ -2302,6 +2002,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
      * @return 操作结果
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public Result<?> cancelOrder(String orderId) {
         log.info("[用户取消订单] 开始处理取消请求，orderId:{}", orderId);
 
@@ -2360,9 +2061,10 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
 
         try {
             if (isSeckillOrder) {
-                log.info("[取消-秒杀票] 仅回滚Redis库存（MySQL在支付时才扣减，下单阶段从未-N），ticketId:{}, userId:{}, quantity:{}",
+                log.info("[取消-秒杀票] 幂等回滚Redis库存 + 释放预占座位（MySQL库存支付时才扣减），ticketId:{}, userId:{}, quantity:{}",
                         ticketId, userId, cancelQuantity);
                 rollbackSeckillRedisOnCancel(ticketId, userId, cancelQuantity, orderId);
+                releasePreOrderSeatsOnCancel(orderId, ticketId, userId);
             } else {
                 log.info("[取消-普通票] 回滚MySQL库存（下单时已预扣-N）+ 释放座位，ticketId:{}, userId:{}, quantity:{}",
                         ticketId, userId, cancelQuantity);
@@ -2405,8 +2107,64 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             return Result.ok();
 
         } catch (Exception e) {
-            log.error("[取消失败] orderId:{}, error:{}", orderId, e.getMessage(), e);
+            markRollbackOnly();
+            log.error("[取消失败] 已回滚数据库事务 orderId:{}, error:{}", orderId, e.getMessage(), e);
             return Result.fail(AppMessages.ORDER_CANCEL_FAIL);
+        }
+    }
+
+    /**
+     * 取消订单时释放 DB 中仍挂在该预订单名下的座位（秒杀分支原先遗漏，CAS 防误释放他人座位）
+     */
+    private void releasePreOrderSeatsOnCancel(String preOrderId, Long ticketId, Long userId) {
+        List<com.echo.entity.Seat> seats = seatService.list(
+                new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<com.echo.entity.Seat>()
+                        .eq("pre_order_id", preOrderId)
+                        .eq("status", 1)
+                        .isNull("order_id"));
+        if (seats == null || seats.isEmpty()) {
+            return;
+        }
+        for (com.echo.entity.Seat seat : seats) {
+            boolean released = seatService.update()
+                    .set("status", 0)
+                    .set("pre_order_id", null)
+                    .eq("id", seat.getId())
+                    .eq("status", 1)
+                    .eq("pre_order_id", preOrderId)
+                    .isNull("order_id")
+                    .update();
+            if (released) {
+                seatService.releaseSeatLockIfOwned(ticketId, seat.getId(), userId);
+            }
+        }
+        log.info("[取消订单] 已释放预占座位 - preOrderId:{}, count:{}", preOrderId, seats.size());
+    }
+
+    private void markRollbackOnly() {
+        try {
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            }
+        } catch (Exception e) {
+            log.warn("[事务] 标记回滚失败: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 事务同步激活时注册到提交后执行；无事务上下文（单元测试/非事务调用）立即执行。
+     * 回调内部需自行捕获异常，避免异常从 afterCommit 传播给提交方。
+     */
+    private void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new org.springframework.transaction.support.TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
         }
     }
 
@@ -2414,19 +2172,23 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         try {
             String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
             String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
-            String pendingSeckillOrderKey = RedisConstants.PENDING_SECKILL_ORDER + preOrderId;
+            String pendingPreOrderKey = RedisConstants.PENDING_PRE_ORDER + preOrderId;
+            String idempotentDoneKey = "seckill:rollback:done:" + preOrderId;
 
-            List<String> keys = java.util.Arrays.asList(stockKey, orderKey, pendingSeckillOrderKey);
+            List<String> keys = java.util.Arrays.asList(
+                    stockKey, orderKey, pendingPreOrderKey, idempotentDoneKey);
             Long result = stringRedisTemplate.execute(
-                    seckillRollbackScript,
+                    seckillRollbackIdempotentScript,
                     keys,
                     String.valueOf(userId),
                     String.valueOf(quantity)
             );
 
-            if (result != null && result == 0) {
+            if (result != null && result == 0L) {
                 log.info("[取消-秒杀Redis回滚] 成功，库存+{}且用户记录已移除，ticketId:{}, userId:{}",
                         quantity, ticketId, userId);
+            } else if (result != null && (result == 1L || result == 2L)) {
+                log.info("[取消-秒杀Redis回滚] 幂等完成/库存Key不存在，跳过重复加库存，result:{}, preOrderId:{}", result, preOrderId);
             } else {
                 log.warn("[取消-秒杀Redis回滚] 返回异常值，需补偿修复，ticketId:{}, userId:{}, quantity:{}, result:{}",
                         ticketId, userId, quantity, result);
@@ -2435,7 +2197,8 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                         userId,
                         "REFUND_SECKILL_RELEASE",
                         "取消订单Redis回滚返回异常值：" + result,
-                        quantity
+                        quantity,
+                        "seckill:rollback:done:" + preOrderId
                 );
             }
         } catch (Exception redisEx) {
@@ -2446,7 +2209,8 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                     userId,
                     "REFUND_SECKILL_RELEASE",
                     "取消订单Redis连接异常：" + redisEx.getMessage(),
-                    quantity
+                    quantity,
+                    "seckill:rollback:done:" + preOrderId
             );
         }
     }
@@ -2624,7 +2388,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
 
             logRefundOperation(orderId, order.getUserId());
 
-            sendNotification(order.getUserId(), NotificationType.REFUND_SUCCESS, NOTIFICATION_REFUND_SUCCESS_TITLE, NOTIFICATION_REFUND_SUCCESS_CONTENT, orderId);
+            orderNotificationSender.send(order.getUserId(), NotificationType.REFUND_SUCCESS, NOTIFICATION_REFUND_SUCCESS_TITLE, NOTIFICATION_REFUND_SUCCESS_CONTENT, orderId);
 
             com.echo.entity.UserInfo userInfo = userInfoService.getById(order.getUserId());
             if (userInfo != null) {
@@ -2708,20 +2472,22 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                             refundQuantity, order.getTicketId(), refundQuantity);
 
                     // Step 2: 再执行 Redis Lua 操作
+                    String refundIdemKey = "seckill:refund:done:" + orderId;
                     try {
                         Long refundResult = stringRedisTemplate.execute(
-                                seckillRefundScript,
+                                seckillRefundIdempotentScript,
                                 java.util.Arrays.asList(
                                         seckillStockKey,                                      // KEYS[1]
-                                        RedisConstants.SECKILL_ORDER_KEY + order.getTicketId() // KEYS[2]
+                                        RedisConstants.SECKILL_ORDER_KEY + order.getTicketId(), // KEYS[2]
+                                        refundIdemKey                                         // KEYS[3] 幂等Key
                                 ),
                                 String.valueOf(order.getUserId()),                          // ARGV[1]
-                                String.valueOf((order.getQuantity() != null) ? order.getQuantity() : 1) // ARGV[2] ✅ Bug18修复：传quantity而非缺省1，支持多票退款
+                                String.valueOf((order.getQuantity() != null) ? order.getQuantity() : 1) // ARGV[2]
                         );
 
-                        if (refundResult != null && refundResult == 0) {
-                            log.info("[管理退款-Redis成功] Lua原子操作完成，ticketId:{}, userId:{}",
-                                    order.getTicketId(), order.getUserId());
+                        if (refundResult != null && (refundResult == 0 || refundResult == 1)) {
+                            log.info("[管理退款-Redis成功] 幂等Lua操作完成，result:{}, ticketId:{}, userId:{}",
+                                    refundResult, order.getTicketId(), order.getUserId());
                         } else {
                             String errorMsg = switch (refundResult != null ? refundResult.intValue() : -99) {
                                 case -1 -> "秒杀库存Key不存在或已过期";
@@ -2739,7 +2505,8 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                                     order.getUserId(),
                                     "REFUND_SECKILL_RELEASE",
                                     String.format("Redis退款操作失败：%s", errorMsg),
-                                    adminRefundQuantity
+                                    adminRefundQuantity,
+                                    refundIdemKey
                             );
                             log.warn("[管理退款-补偿任务已创建] taskId:{}, 将由后台任务异步修复Redis数据",
                                     redisCompensateTaskId);
@@ -2756,7 +2523,8 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                                 order.getUserId(),
                                 "REFUND_SECKILL_RELEASE",
                                 "Redis连接异常：" + redisEx.getMessage(),
-                                adminRefundQuantity2
+                                adminRefundQuantity2,
+                                refundIdemKey
                         );
                     }
 
@@ -2866,7 +2634,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
 
             // 清理关键业务缓存（订单相关）
             try {
-                Set<String> adminOrderKeys = stringRedisTemplate.keys("admin:orders:*");
+                Set<String> adminOrderKeys = com.echo.utils.RedisScanUtils.scan(stringRedisTemplate, "admin:orders:*");
                 if (adminOrderKeys != null && !adminOrderKeys.isEmpty()) {
                     stringRedisTemplate.delete(adminOrderKeys);
                 }
@@ -2910,315 +2678,12 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
      */
     @Override
     public Result<?> verifyOrder(String verificationCode) {
-        log.info("[核销] 开始处理核销请求，code:{}", verificationCode);
-
-        if (verificationCode == null || verificationCode.trim().isEmpty()) {
-            log.warn("[核销拒绝] 核销码为空");
-            return Result.fail(AppMessages.ORDER_VERIFY_CODE_EMPTY);
-        }
-
-        if (verificationCode.length() != 8 || !verificationCode.matches("^[A-Z0-9]{8}$")) {
-            log.warn("[核销拒绝] 核销码格式错误，length:{}, code:{}",
-                    verificationCode.length(),
-                    verificationCode.length() > 8 ? verificationCode.substring(0, 8) + "***" : verificationCode);
-            return Result.fail(AppMessages.ORDER_VERIFY_CODE_FORMAT_ERROR);
-        }
-
-        String redisValue = stringRedisTemplate.opsForValue().get(VERIFY_CODE_KEY + verificationCode);
-        if (redisValue == null) {
-            log.warn("[核销拒绝] 核销码无效，code:{}", verificationCode);
-            return Result.fail(AppMessages.VERIFICATION_CODE_INVALID);
-        }
-
-        Long orderId;
-        int ticketIndex = 0;
-
-        try {
-            String[] parts = redisValue.split(":");
-            orderId = Long.valueOf(parts[0]);
-            if (parts.length > 1) {
-                ticketIndex = Integer.parseInt(parts[1]);
-            }
-        } catch (Exception e) {
-            log.warn("[核销拒绝] Redis数据格式异常，redisValue:{}", redisValue);
-            return Result.fail(AppMessages.ORDER_VERIFY_CODE_DATA_ERROR);
-        }
-
-        TicketOrder order = getById(orderId);
-        if (order == null) {
-            log.warn("[核销拒绝] 订单不存在，orderId:{}", orderId);
-            return Result.fail(AppMessages.ORDER_NOT_EXIST);
-        }
-        if (order.getStatus() == null || order.getStatus() != OrderStatus.PAID.getCode()) {
-            log.warn("[核销拒绝] 订单状态异常，orderId:{}, status:{}", orderId, order.getStatus());
-            return Result.fail(AppMessages.VERIFICATION_CODE_INVALID);
-        }
-
-        Ticket ticket = ticketService.getById(order.getTicketId());
-        if (ticket == null) {
-            log.warn("[核销拒绝] 票种不存在，ticketId:{}", order.getTicketId());
-            return Result.fail("票种信息不存在");
-        }
-
-        Show show = showService.getById(ticket.getShowId());
-        if (show != null) {
-            LocalDateTime now = LocalDateTime.now();
-            LocalDateTime openTime = show.getOpenTime();
-            LocalDateTime endTime = show.getEndTime();
-
-            log.info("[核销] 演出时间校验 - showId:{}, openTime:{}, endTime:{}, 当前时间:{}",
-                    show.getId(), openTime, endTime, now);
-
-            if (openTime != null && now.isBefore(openTime)) {
-                long minutesUntilStart = java.time.Duration.between(now, openTime).toMinutes();
-                log.warn("[核销拒绝] 演出未开始 - orderId:{}, showId:{}, 距离开始还有{}分钟",
-                        orderId, show.getId(), minutesUntilStart);
-                return Result.fail(String.format("演出尚未开始（%s后开场），暂不可核销",
-                        formatDuration(minutesUntilStart)));
-            }
-
-            if (endTime != null && now.isAfter(endTime)) {
-                log.warn("[核销拒绝] 演出已结束 - orderId:{}, showId:{}, endTime:{}, 当前时间:{}",
-                        orderId, show.getId(), endTime, now);
-                return Result.fail("演出已结束，无法核销");
-            }
-
-            log.info("[核销] 演出时间校验通过 - showId:{}, 演出进行中", show.getId());
-        }
-
-        String usedKey = VERIFY_USED_KEY + orderId + ":" + ticketIndex;
-        Boolean alreadyUsed = stringRedisTemplate.hasKey(usedKey);
-        if (Boolean.TRUE.equals(alreadyUsed)) {
-            String usedTimeStr = stringRedisTemplate.opsForValue().get(usedKey);
-            if (usedTimeStr != null) {
-                try {
-                    LocalDateTime usedTime = LocalDateTime.parse(usedTimeStr);
-                    log.warn("[核销拒绝] 该票已核销，orderId:{}, ticketIndex:{}, usedTime:{}",
-                            orderId, ticketIndex, usedTime);
-                } catch (Exception e) {
-                    log.warn("[核销拒绝] 该票已核销（时间解析失败），orderId:{}, ticketIndex:{}", orderId, ticketIndex);
-                }
-            }
-            return Result.fail(AppMessages.format(AppMessages.ORDER_VERIFY_CODE_USED, ticketIndex + 1));
-        }
-
-        LocalDateTime now = LocalDateTime.now();
-        stringRedisTemplate.opsForValue().set(usedKey, now.toString(), 30, java.util.concurrent.TimeUnit.DAYS);
-
-        String codeListJson = order.getVerificationCode();
-
-        boolean isSingleTicketMode = true;
-        List<String> allCodes = null;
-
-        if (codeListJson != null && codeListJson.trim().startsWith("[")) {
-            try {
-                allCodes = com.alibaba.fastjson.JSON.parseArray(codeListJson, String.class);
-                if (allCodes != null && !allCodes.isEmpty()) {
-                    isSingleTicketMode = false;
-                    log.debug("[核销] 检测到多票模式（JSON数组），总票数:{}", allCodes.size());
-                }
-            } catch (Exception e) {
-                log.warn("[核销] JSON解析失败，回退到单票模式 - orderId:{}, error:{}", orderId, e.getMessage());
-            }
-        }
-
-        if (isSingleTicketMode) {
-            log.info("[核销] 单票核销模式（一子单一票）- orderId:{}, ticketIndex:{}", orderId, ticketIndex);
-
-            order.setStatus(OrderStatus.USED.getCode());
-            order.setUseTime(now);
-            order.setUpdateTime(now);
-            // 状态写入统一走状态机唯一入口：规则校验(仅已支付2可核销) + 条件更新(并发安全)
-            java.util.Map<String, Object> verifyExtra = new java.util.HashMap<>();
-            verifyExtra.put("use_time", now);
-            verifyExtra.put("update_time", now);
-            com.echo.statemachine.OrderStateMachine.TransitionContext verifyCtx =
-                    com.echo.statemachine.OrderStateMachine.TransitionContext.of(
-                            order.getUserId(), order.getTicketId(), order.getShowId(),
-                            order.getQuantity(), "管理员核销");
-            var verifyStateResult = orderStateMachine.applyTransition(
-                    String.valueOf(orderId), OrderStatus.USED.getCode(), verifyExtra, verifyCtx);
-            if (!verifyStateResult.isSuccess()) {
-                stringRedisTemplate.delete(usedKey);  // 回滚本次核销码占用
-                log.warn("[核销失败] 状态机拦截 - orderId:{}, 原因:{}", orderId, verifyStateResult.getErrorMessage());
-                return Result.fail(verifyStateResult.getErrorMessage());
-            }
-
-            log.info("[核销] 单张票核销完成，订单状态更新为已核销 - orderId:{}, 核销码:{}", orderId, verificationCode);
-
-            try {
-                OrderStatusChangeEvent verifyEvent = OrderStatusChangeEvent.verifyEvent(
-                        String.valueOf(orderId),
-                        order.getUserId(),
-                        order.getTicketId(),
-                        order.getShowId(),
-                        OrderStatus.PAID.getCode(),
-                        OrderStatusDTO.USED()
-                );
-                applicationEventPublisher.publishEvent(verifyEvent);
-                log.info("[核销] 已发布 OrderVerifyEvent - orderId:{}, ticketId:{}", orderId, order.getTicketId());
-            } catch (Exception eventEx) {
-                log.warn("[核销] 发布领域事件失败（不影响主流程） - error:{}", eventEx.getMessage());
-            }
-        } else {
-            log.info("[核销] 多票核销模式（整单多子单）- orderId:{}, 总票数:{}, 当前核销第{}张}",
-                    orderId, allCodes.size(), ticketIndex + 1);
-
-            java.util.List<String> verifyKeys = new java.util.ArrayList<>();
-            for (int i = 0; i < allCodes.size(); i++) {
-                verifyKeys.add(VERIFY_USED_KEY + orderId + ":" + i);
-            }
-            java.util.List<String> verifyResults = stringRedisTemplate.opsForValue().multiGet(verifyKeys);
-            long verifiedCount = verifyResults.stream().filter(java.util.Objects::nonNull).count();
-
-            if (verifiedCount >= allCodes.size()) {
-                order.setStatus(OrderStatus.USED.getCode());
-                order.setUseTime(now);
-                order.setUpdateTime(now);
-                // 状态写入统一走状态机唯一入口：规则校验(仅已支付2可核销) + 条件更新(并发安全)
-                java.util.Map<String, Object> verifyExtra = new java.util.HashMap<>();
-                verifyExtra.put("use_time", now);
-                verifyExtra.put("update_time", now);
-                com.echo.statemachine.OrderStateMachine.TransitionContext verifyCtx =
-                        com.echo.statemachine.OrderStateMachine.TransitionContext.of(
-                                order.getUserId(), order.getTicketId(), order.getShowId(),
-                                order.getQuantity(), "管理员核销(最后一张)");
-                var verifyStateResult = orderStateMachine.applyTransition(
-                        String.valueOf(orderId), OrderStatus.USED.getCode(), verifyExtra, verifyCtx);
-                if (!verifyStateResult.isSuccess()) {
-                    stringRedisTemplate.delete(usedKey);  // 回滚本次核销码占用
-                    log.warn("[核销失败] 状态机拦截 - orderId:{}, 原因:{}", orderId, verifyStateResult.getErrorMessage());
-                    return Result.fail(verifyStateResult.getErrorMessage());
-                }
-                log.info("[核销] 所有票已核销完毕，订单状态更新为已核销 - orderId:{}, totalTickets:{}", orderId, allCodes.size());
-
-                try {
-                    OrderStatusChangeEvent verifyEvent = OrderStatusChangeEvent.verifyEvent(
-                            String.valueOf(orderId),
-                            order.getUserId(),
-                            order.getTicketId(),
-                            order.getShowId(),
-                            2,
-                            OrderStatusDTO.USED()
-                    );
-                    applicationEventPublisher.publishEvent(verifyEvent);
-                    log.info("[核销] 已发布 OrderVerifyEvent（多票完成） - orderId:{}, ticketId:{}", orderId, order.getTicketId());
-                } catch (Exception eventEx) {
-                    log.warn("[核销] 发布领域事件失败（不影响主流程） - error:{}", eventEx.getMessage());
-                }
-            } else {
-                log.info("[核销] 单张票核销成功 - orderId:{}, ticketIndex:{}, 进度:{}/{}",
-                        orderId, ticketIndex, verifiedCount + 1, allCodes.size());
-            }
-        }
-
-        try {
-            OperationLog verifyLog = new OperationLog();
-            verifyLog.setOperatorId(order.getUserId());
-            verifyLog.setOperatorName("用户#" + order.getUserId());
-            verifyLog.setOperationType("VERIFY_ORDER");
-            verifyLog.setTargetType("order");
-            verifyLog.setTargetIds(orderId + ":" + ticketIndex);
-            verifyLog.setOperationDetail(String.format("核销订单 #%d 第%d张票，核销码：%s", orderId, ticketIndex + 1, verificationCode));
-            verifyLog.setResultStatus(OperationResultStatus.SUCCESS);
-            verifyLog.setIpAddress(getClientIp());
-            // createdAt 由 MetaObjectHandler 自动填充
-            operationLogService.save(verifyLog);
-            log.info("[操作日志] [成功] 核销操作已记录 - orderId:{}, ticketIndex:{}", orderId, ticketIndex);
-        } catch (Exception e) {
-            log.error("[操作日志] [失败] 记录核销操作失败 - orderId:{}, error:{}", orderId, e.getMessage());
-        }
-
-        log.info("[核销成功] orderId:{}, userId:{}, ticketIndex:{}, code:{}", orderId, order.getUserId(), ticketIndex, verificationCode);
-        sendNotification(order.getUserId(), NotificationType.VERIFICATION_SUCCESS, NOTIFICATION_VERIFICATION_SUCCESS_TITLE, NOTIFICATION_VERIFICATION_SUCCESS_CONTENT, orderId);
-
-        Map<String, Object> resultData = new HashMap<>();
-        resultData.put("orderId", orderId);
-        resultData.put("ticketIndex", ticketIndex);
-        resultData.put("totalTickets", (isSingleTicketMode ? 1 : (allCodes != null ? allCodes.size() : 1)));
-
-        return Result.ok(resultData);
+        return orderVerificationService.verifyOrder(verificationCode);
     }
 
     @Override
     public Result<?> checkVerificationStatus(Long orderId, Integer ticketIndex) {
-        log.info("[核销状态检查] 开始，orderId:{}, ticketIndex:{}", orderId, ticketIndex);
-
-        if (orderId == null || ticketIndex == null) {
-            log.warn("[核销状态检查] 参数为空");
-            return Result.fail(AppMessages.REVIEW_PARAM_EMPTY);
-        }
-
-        try {
-            TicketOrder order = getById(orderId);
-            if (order == null) {
-                log.warn("[核销状态检查] 订单不存在，orderId:{}", orderId);
-                return Result.fail(AppMessages.ORDER_NOT_EXIST);
-            }
-
-            String usedKey = VERIFY_USED_KEY + orderId + ":" + ticketIndex;
-            Boolean hasUsed = stringRedisTemplate.hasKey(usedKey);
-            boolean isUsed = Boolean.TRUE.equals(hasUsed);
-
-            java.util.Map<String, Object> result = new java.util.HashMap<>();
-            result.put("used", isUsed);
-
-            if (isUsed) {
-                String useTimeStr = stringRedisTemplate.opsForValue().get(usedKey);
-                result.put("useTime", useTimeStr != null ? useTimeStr : "");
-            }
-
-            log.info("[核销状态检查] 完成，orderId:{}, ticketIndex:{}, used:{}", orderId, ticketIndex, hasUsed);
-
-            return Result.ok(result);
-        } catch (Exception e) {
-            log.error("[核销状态检查] 异常，orderId:{}, ticketIndex:{}, error:{}", orderId, ticketIndex, e.getMessage(), e);
-            return Result.fail(AppMessages.ORDER_VERIFY_STATUS_QUERY_FAIL);
-        }
-    }
-
-    /**
-     * 获取订单状态的中文描述
-     *
-     * @param status 订单状态码
-     * @return 状态描述
-     */
-    private String formatDuration(long totalMinutes) {
-        if (totalMinutes < 60) {
-            return totalMinutes + "分钟";
-        }
-        long hours = totalMinutes / 60;
-        long minutes = totalMinutes % 60;
-        if (minutes == 0) {
-            return hours + "小时";
-        }
-        return hours + "小时" + minutes + "分钟";
-    }
-
-    private String getOrderStatusDescription(int status) {
-        return OrderStatus.descriptionOf(status);
-    }
-
-    private String getClientIp() {
-        try {
-            org.springframework.web.context.request.ServletRequestAttributes attrs =
-                    (org.springframework.web.context.request.ServletRequestAttributes)
-                            org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
-            if (attrs != null) {
-                javax.servlet.http.HttpServletRequest request = attrs.getRequest();
-                String ip = request.getHeader("X-Forwarded-For");
-                if (ip == null || ip.isEmpty() || "unknown".equalsIgnoreCase(ip)) {
-                    ip = request.getHeader("X-Real-IP");
-                }
-                if (ip == null || ip.isEmpty() || "unknown".equalsIgnoreCase(ip)) {
-                    ip = request.getRemoteAddr();
-                }
-                return ip != null ? ip : "unknown";
-            }
-        } catch (Exception e) {
-            log.warn("[IP获取] 获取客户端IP失败", e);
-        }
-        return "unknown";
+        return orderVerificationService.checkVerificationStatus(orderId, ticketIndex);
     }
 
     private void logRefundOperation(Long orderId, Long userId) {
@@ -3238,206 +2703,12 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             refundLog.setTargetIds(String.valueOf(orderId));
             refundLog.setOperationDetail(String.format("管理员审批订单 #%d 退款，用户：%d", orderId, userId));
             refundLog.setResultStatus(OperationResultStatus.SUCCESS);
-            refundLog.setIpAddress(getClientIp());
+            refundLog.setIpAddress(com.echo.utils.WebRequestUtils.getClientIp());
             // createdAt 由 MetaObjectHandler 自动填充
             operationLogService.save(refundLog);
             log.info("[操作日志] [成功] 审批退款操作已记录 - orderId:{}", orderId);
         } catch (Exception e) {
             log.error("[操作日志] [失败] 记录审批退款操作失败 - orderId:{}, error:{}", orderId, e.getMessage());
-        }
-    }
-
-    private void sendNotification(Long userId, NotificationType type, String title, String content, Long relatedId) {
-        try {
-            NotificationMessage msg = NotificationMessage.of(userId, type, title, content, relatedId);
-            rocketMQTemplate.asyncSend(MqConstants.NOTIFICATION_TOPIC,
-                    MessageBuilder.withPayload(msg).build(),
-                    new SendCallback() {
-                        @Override
-                        public void onSuccess(SendResult sendResult) {
-                            log.debug("[通知] 通知消息已发送，userId:{}, type:{}", userId, type);
-                        }
-                        @Override
-                        public void onException(Throwable e) {
-                            log.warn("[通知] 通知消息发送失败（不影响核心功能），userId:{}, type:{}, error:{}", userId, type, e.getMessage());
-                        }
-                    });
-        } catch (Exception e) {
-            log.warn("[通知] 发送通知异常（不影响核心功能），userId:{}, error:{}", userId, e.getMessage());
-        }
-    }
-
-    /**
-     * 生成8位随机核销码（数字+大写字母混合）
-     * <p>
-     * 规则：
-     * - 长度：8位
-     * - 字符集：0-9数字 + A-Z大写字母（排除易混淆的I、O）
-     * - 格式：数字和字母交替出现，增强可读性
-     * - 安全性：10次重试 + 时间戳兜底，杜绝碰撞
-     * <p>
-     * 示例输出：
-     * - A3K7M2P9
-     * - 5B8X1Q4R
-     * - M2N6P3K8
-     */
-    private String generateVerificationCode() {
-        final String DIGITS = "0123456789";
-        final String LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-        final int MAX_RETRY = 10;
-
-        for (int retry = 0; retry < MAX_RETRY; retry++) {
-            StringBuilder code = new StringBuilder(8);
-
-            for (int i = 0; i < 8; i++) {
-                if (i % 2 == 0) {
-                    code.append(LETTERS.charAt(SECURE_RANDOM.nextInt(LETTERS.length())));
-                } else {
-                    code.append(DIGITS.charAt(SECURE_RANDOM.nextInt(DIGITS.length())));
-                }
-            }
-
-            String generatedCode = code.toString();
-
-            String existingOrderId = stringRedisTemplate.opsForValue().get(VERIFY_CODE_KEY + generatedCode);
-            if (existingOrderId == null) {
-                log.debug("[核销码生成] 成功 - code:{}, 重试次数:{}", generatedCode, retry);
-                return generatedCode;
-            }
-
-            log.warn("[核销码生成] 碰撞重试 - code:{}, 已存在orderId:{}, 第{}/{}次重试",
-                    generatedCode, existingOrderId, retry + 1, MAX_RETRY);
-        }
-
-        // 兜底方案：使用时间戳+随机数组合，确保唯一性
-        String timestamp = String.valueOf(System.currentTimeMillis());
-        String randomPart = String.valueOf(SECURE_RANDOM.nextInt(10000));
-        String fallbackCode = (timestamp + randomPart).substring(0, 8).toUpperCase();
-
-        log.warn("[核销码生成] 使用时间戳兜底方案 - code:{}（已重试{}次）", fallbackCode, MAX_RETRY);
-
-        // 再次检查兜底码是否冲突（理论上不会，但防御性编程）
-        String existingOrderId = stringRedisTemplate.opsForValue().get(VERIFY_CODE_KEY + fallbackCode);
-        if (existingOrderId != null) {
-            // 极端情况：使用完整UUID作为最终兜底
-            fallbackCode = UUID.randomUUID().toString().replace("-", "").substring(0, 8).toUpperCase();
-            log.error("[核销码生成] 极端情况使用UUID兜底 - code:{}", fallbackCode);
-        }
-
-        return fallbackCode;
-    }
-
-    private Result<?> buildOrderDetail(TicketOrder order, Long currentUserId) {
-        // 权限校验：确保当前用户只能查看自己的订单
-        if (currentUserId != null && !currentUserId.equals(order.getUserId())) {
-            log.warn("[构建订单详情] 权限不足 - 当前用户:{}，订单所有者:{}", currentUserId, order.getUserId());
-            return Result.fail(AppMessages.ORDER_NO_PERMISSION);
-        }
-
-        Map<String, Object> orderDetail = new HashMap<>();
-        orderDetail.put("id", order.getId());
-        orderDetail.put("userId", order.getUserId());
-        orderDetail.put("ticketId", order.getTicketId());
-        orderDetail.put("status", order.getStatus());
-        orderDetail.put("createTime", order.getCreateTime());
-        orderDetail.put("payTime", order.getPayTime());
-
-        // 获取购买数量（重要：普通票可以买多张）
-        int quantity = order.getQuantity() != null ? order.getQuantity() : 1;
-        orderDetail.put("quantity", quantity);
-
-        Ticket ticket = ticketService.getById(order.getTicketId());
-        if (ticket != null) {
-            orderDetail.put("ticketTitle", ticket.getTitle());
-
-            // 计算总金额（单价 × 数量）
-            long unitPrice = ticket.getPayValue() != null ? ticket.getPayValue() : 0L;
-            long totalPrice = unitPrice * quantity;
-            orderDetail.put("unitPrice", unitPrice);      // 单价
-            orderDetail.put("payValue", totalPrice);         // [总价] 总价
-
-            log.info("[构建订单详情] 票价计算 - ticketId:{}, unitPrice:{}, quantity:{}, totalPrice:{}",
-                    ticket.getId(), unitPrice, quantity, totalPrice);
-
-            Show show = showService.getById(ticket.getShowId());
-            if (show != null) {
-                orderDetail.put("showName", show.getName());
-            }
-        } else {
-            log.warn("[构建订单详情] 票种信息不存在，ticketId:{}", order.getTicketId());
-        }
-
-        if (order.getVerificationCode() != null) {
-            int status = order.getStatus() != null ? order.getStatus() : OrderStatus.RESERVED.getCode();
-
-            if (OrderStatus.PAID.getCode() == status) {
-                orderDetail.put("verificationCode", order.getVerificationCode());
-                log.info("[构建订单详情] [显示核销码] orderId:{}, status:已支付", order.getId());
-            } else if (OrderStatus.REFUND_PENDING.getCode() == status) {
-                orderDetail.put("verificationCodeHidden", true);
-                orderDetail.put("verificationCodeReason", "订单正在申请退款中，核销码已暂时隐藏");
-                log.info("[构建订单详情] [隐藏核销码] orderId:{}, status:申请退款中, 原因:退款审核期间隐藏", order.getId());
-            } else if (OrderStatus.REFUNDED.getCode() == status) {
-                orderDetail.put("verificationCodeHidden", true);
-                orderDetail.put("verificationCodeReason", "订单已退款，核销码已失效");
-                log.info("[构建订单详情] [隐藏核销码] orderId:{}, status:已退款, 原因:订单已取消", order.getId());
-            } else if (OrderStatus.REFUND_REJECTED.getCode() == status) {
-                orderDetail.put("verificationCode", order.getVerificationCode());
-                log.info("[构建订单详情] [恢复显示核销码] orderId:{}, status:退款被拒绝, 核销码重新可见", order.getId());
-            } else if (OrderStatus.USED.getCode() == status) {
-                orderDetail.put("verificationCode", order.getVerificationCode());
-                log.info("[构建订单详情] [显示核销码] orderId:{}, status:已核销（历史记录）", order.getId());
-            } else {
-                log.debug("[构建订单详情] [无核销码] orderId:{}, status:{}（未支付状态无核销码）", order.getId(), status);
-            }
-        }
-
-        log.info("[查询成功（数据库）] orderId:{}, 状态:{}, quantity:{}",
-                order.getId(), order.getStatus(), quantity);
-        return Result.ok(orderDetail);
-    }
-
-    private Result<?> buildPendingOrderFromCache(String cachedJson, Long orderId, Long currentUserId) {
-        try {
-            Map<String, Object> cachedOrder = com.alibaba.fastjson.JSON.parseObject(cachedJson, Map.class);
-
-            Long cachedUserId = ((Number) cachedOrder.get("userId")).longValue();
-            if (!cachedUserId.equals(currentUserId)) {
-                log.warn("[查询拒绝] 无权查看他人订单（缓存重试），orderId:{}", orderId);
-                return Result.fail(AppMessages.ORDER_NO_PERMISSION);
-            }
-
-            Long ticketId = ((Number) cachedOrder.get("ticketId")).longValue();
-            Ticket ticket = ticketService.getById(ticketId);
-
-            Map<String, Object> orderDetail = new HashMap<>();
-            orderDetail.put("id", orderId);
-            orderDetail.put("userId", cachedUserId);
-            orderDetail.put("ticketId", ticketId);
-            Integer cachedStatusForCheck1 = cachedOrder.get("status") != null ?
-                    ((Number) cachedOrder.get("status")).intValue() : 0;
-            orderDetail.put("status", cachedStatusForCheck1);
-            orderDetail.put("createTime", cachedOrder.get("createTime"));
-            orderDetail.put("pending", true);
-
-            if (ticket != null) {
-                orderDetail.put("ticketTitle", ticket.getTitle());
-                // 计算总金额（单价 × 数量）
-                int quantity = cachedOrder.get("quantity") != null ?
-                        ((Number) cachedOrder.get("quantity")).intValue() : 1;
-                long unitPrice = ticket.getPayValue() != null ? ticket.getPayValue() : 0L;
-                long totalPrice = unitPrice * quantity;
-                orderDetail.put("quantity", quantity);
-                orderDetail.put("unitPrice", unitPrice);
-                orderDetail.put("payValue", totalPrice);
-            }
-
-            log.info("[查询成功（缓存重试）] orderId:{}, 状态:待支付（MQ处理中）", orderId);
-            return Result.ok(orderDetail);
-
-        } catch (Exception e) {
-            log.error("[构建缓存订单失败] 解析JSON异常，orderId:{}, error:{}", orderId, e.getMessage(), e);
-            return Result.fail(AppMessages.ORDER_DATA_ERROR);
         }
     }
 
@@ -3619,6 +2890,10 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
     }
 
     private Long createRedisCompensateTask(Long ticketId, Long userId, String taskType, String errorMessage, int quantity) {
+        return createRedisCompensateTask(ticketId, userId, taskType, errorMessage, quantity, null);
+    }
+
+    private Long createRedisCompensateTask(Long ticketId, Long userId, String taskType, String errorMessage, int quantity, String idemKey) {
         try {
             Long taskId = redisWorker.nextId("compensate_task");
 
@@ -3634,6 +2909,9 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             compensateTask.put("createTime", LocalDateTime.now());
             compensateTask.put("nextExecuteTime", LocalDateTime.now().plusMinutes(1));  // 1分钟后首次重试
             compensateTask.put("quantity", quantity);
+            if (idemKey != null) {
+                compensateTask.put("idemKey", idemKey);
+            }
 
             String taskKey = "compensate:redis:task:" + taskId;
             stringRedisTemplate.opsForValue().set(
@@ -3694,84 +2972,4 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         }
     }
 
-    private Result<?> queryPendingOrderFromCache(String tempId, Long userId) {
-        log.info("[查询预订单] 从Redis缓存查询预订单，tempId:{}", tempId);
-
-        String pendingKey = RedisConstants.PENDING_PRE_ORDER + tempId;
-        try {
-            PreOrder preOrder = preOrderService.getById(tempId);
-
-            String cachedJson = stringRedisTemplate.opsForValue().get(pendingKey);
-
-            if (cachedJson == null || cachedJson.isEmpty()) {
-                if (preOrder == null) {
-                    log.warn("[查询预订单] 缓存和DB均未找到预订单，tempId:{}", tempId);
-                    return Result.fail(AppMessages.ORDER_NOT_EXIST_OR_EXPIRED);
-                }
-            }
-
-            Map<String, Object> cachedOrder = cachedJson != null && !cachedJson.isEmpty()
-                    ? com.alibaba.fastjson.JSON.parseObject(cachedJson, Map.class)
-                    : new HashMap<>();
-
-            Long cachedUserId = preOrder != null ? preOrder.getUserId()
-                    : ((Number) cachedOrder.get("userId")).longValue();
-
-            if (!cachedUserId.equals(userId)) {
-                log.warn("[查询拒绝] 无权查看他人预订单，tempId:{}, cachedUserId:{}, currentUserId:{}",
-                        tempId, cachedUserId, userId);
-                return Result.fail(AppMessages.ORDER_NO_PERMISSION);
-            }
-
-            Long ticketId = preOrder != null ? preOrder.getTicketId()
-                    : ((Number) cachedOrder.get("ticketId")).longValue();
-            Ticket ticket = ticketService.getById(ticketId);
-
-            Map<String, Object> orderDetail = new HashMap<>();
-            orderDetail.put("id", tempId);
-            orderDetail.put("userId", cachedUserId);
-            orderDetail.put("ticketId", ticketId);
-            Integer cachedStatusForCheck2 = cachedOrder.get("status") != null ?
-                    ((Number) cachedOrder.get("status")).intValue() : 0;
-            if (preOrder != null && preOrder.getStatus() != null) {
-                cachedStatusForCheck2 = preOrder.getStatus();
-            }
-            orderDetail.put("status", cachedStatusForCheck2);
-            orderDetail.put("createTime", cachedOrder.get("createTime"));
-            orderDetail.put("pending", true);
-
-            if (ticket != null) {
-                orderDetail.put("ticketTitle", ticket.getTitle());
-                orderDetail.put("showName", getShowName(ticket.getShowId()));
-            }
-            int quantity = preOrder != null && preOrder.getQuantity() != null ? preOrder.getQuantity() : 1;
-            if (preOrder == null && cachedOrder.get("quantity") != null) {
-                quantity = ((Number) cachedOrder.get("quantity")).intValue();
-            }
-            long frozenUnitPrice = preOrder != null && preOrder.getPayValue() != null
-                    ? preOrder.getPayValue()
-                    : (ticket != null && ticket.getPayValue() != null ? ticket.getPayValue() : 0L);
-            long totalPrice = frozenUnitPrice * quantity;
-            orderDetail.put("quantity", quantity);
-            orderDetail.put("unitPrice", frozenUnitPrice);
-            orderDetail.put("payValue", totalPrice);
-
-            log.info("[查询成功（预订单）] tempId:{}, 状态:待支付, 冻结单价:{}", tempId, frozenUnitPrice);
-            return Result.ok(orderDetail);
-        } catch (Exception e) {
-            log.error("[查询预订单] 缓存读取异常，tempId:{}, error:{}", tempId, e.getMessage(), e);
-            return Result.fail(AppMessages.ORDER_NOT_EXIST_OR_EXPIRED);
-        }
-    }
-
-    private String getShowName(Long showId) {
-        if (showId == null) return "未知演出";
-        try {
-            Show show = showService.getById(showId);
-            return show != null ? show.getName() : "未知演出";
-        } catch (Exception e) {
-            log.warn("[获取演出名] 查询失败，showId:{}, error:{}", showId, e.getMessage());
-            return "未知演出";
-        }
-    }
 }

@@ -261,7 +261,7 @@ export async function createSignature(data, secret) {
  * @param {string} token - Token值
  * @param {number} expiresIn - 过期时间（毫秒），默认7天
  */
-export function secureStoreToken(token, expiresIn = 7 * 24 * 60 * 60 * 1000) {
+export async function secureStoreToken(token, expiresIn = 7 * 24 * 60 * 60 * 1000) {
   try {
     // 生成设备唯一标识
     let deviceId = localStorage.getItem('device_id')
@@ -271,7 +271,7 @@ export function secureStoreToken(token, expiresIn = 7 * 24 * 60 * 60 * 1000) {
     }
 
     // 加密Token
-    const encrypted = aesEncrypt(token, deviceId)
+    const encrypted = await aesEncrypt(token, deviceId)
 
     // 存储加密后的Token和元信息
     const tokenData = {
@@ -288,7 +288,7 @@ export function secureStoreToken(token, expiresIn = 7 * 24 * 60 * 60 * 1000) {
   } catch (error) {
     console.error('[Crypto] Token存储失败:', error)
     // 降级为普通存储
-    localStorage.setItem('token', token)
+    sessionStorage.setItem('token', token)
   }
 }
 

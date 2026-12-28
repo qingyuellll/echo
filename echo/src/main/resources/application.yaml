@@ -187,6 +187,7 @@ echo:
       - /error
       - /admin/login
       - /admin/code
+      - /admin/captcha
       - /admin/init-password
       - /user/login
       - /user/code
@@ -232,6 +233,7 @@ echo:
       - /user/login
       - /admin/login
       - /admin/code
+      - /admin/captcha
       # 接口文档与运行指标：开发/测试环境直接访问，生产环境由网关层限制来源
       - /swagger-ui/**
       - /swagger-ui.html
@@ -244,7 +246,6 @@ echo:
       - /user/info/{id}
       - /user/search
       - /user/profile/{id}
-      - /admin/logout
       - /follow/status/**
       - /follow/common/**
       - /show/search
@@ -267,12 +268,9 @@ echo:
       - /show-review-comments/of/**
       - /statistics/dashboard
       - /statistics/hot-shows
-      - /statistics/sales-trend
+      - /show/scroll
+      - /show-review/guide-insights
     admin-logout-path: /admin/logout
-    special-login-paths:
-      - /show/favorite/my
-      - /show/follow/my
-      - /upload/**
     # 引导入口：跳过登录校验、管理员身份校验与 CSRF 校验，授权交给引导令牌
     bootstrap-paths:
       - /admin/init-password

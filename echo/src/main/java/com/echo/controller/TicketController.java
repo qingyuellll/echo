@@ -55,6 +55,11 @@ public class TicketController {
             @Parameter(description = "演出ID", required = true)
             @PathVariable("showId") Long showId) {
 
+        if (UserHolder.getAdmin() == null) {
+            log.warn("[Controller] 非管理员尝试刷新票种缓存 - showId:{}", showId);
+            return Result.fail(AppMessages.PERMISSION_ADMIN_REQUIRED);
+        }
+
         log.info("[Controller] 刷新票种缓存（Write-Through），showId:{}", showId);
         ticketService.refreshTicketCache(showId);
         return Result.ok();

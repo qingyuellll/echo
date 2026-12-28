@@ -69,12 +69,19 @@ const router = createRouter({
 
 let adminInfoCache = null
 let adminInfoPromise = null
+let adminInfoToken = null
 
 async function verifyAdminRole() {
+  const requestToken = sessionStorage.getItem('token')
   try {
     const res = await api.getAdminInfo()
     if (res && res.data) {
+      // 请求期间若切换了账号/Token，禁止把旧账号缓存写入新会话
+      if (sessionStorage.getItem('token') !== requestToken) {
+        return false
+      }
       adminInfoCache = res.data
+      adminInfoToken = requestToken
       sessionStorage.setItem('admin_roleLevel', res.data.roleLevel ?? 1)
       sessionStorage.setItem('admin_name', res.data.name ?? '')
       return true
@@ -106,7 +113,7 @@ router.beforeEach(async (to, from, next) => {
   // 需要管理员身份的页面（除登录页外的所有页面）
   if (to.meta.requiresAdmin) {
     // 如果已有缓存的管理员信息且未过期，直接放行
-    if (adminInfoCache && sessionStorage.getItem('admin_roleLevel')) {
+    if (adminInfoCache && adminInfoToken === token && sessionStorage.getItem('admin_roleLevel')) {
       next()
       return
     }
@@ -121,7 +128,9 @@ router.beforeEach(async (to, from, next) => {
           console.warn('[路由守卫] 管理员身份验证失败，清除无效token')
           sessionStorage.removeItem('token')
           sessionStorage.removeItem('admin_roleLevel')
+          sessionStorage.removeItem('adminInfo')
           adminInfoCache = null
+          adminInfoToken = null
           next({ name: 'Login' })
         }
       } catch (e) {
@@ -143,7 +152,9 @@ router.beforeEach(async (to, from, next) => {
         console.warn('[路由守卫] Token无效或非管理员Token，重定向到登录页')
         sessionStorage.removeItem('token')
         sessionStorage.removeItem('admin_roleLevel')
+        sessionStorage.removeItem('adminInfo')
         adminInfoCache = null
+        adminInfoToken = null
         next({ name: 'Login' })
       }
     } catch (error) {

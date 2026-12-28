@@ -89,6 +89,14 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
     @Resource
     private ShowCacheInvalidator showCacheInvalidator;
 
+    @Resource
+    private com.echo.component.admin.AdminOrderQueryService adminOrderQueryService;
+
+    @Resource
+    private com.echo.component.admin.AdminAuthService adminAuthService;
+    @Resource
+    private com.echo.component.AuthComponent authComponent;
+
     /** 验证码重发最小间隔（秒）：距上次下发不足该值时拒绝重发 */
     private static final long CODE_RESEND_INTERVAL_SECONDS = 60L;
 
@@ -139,410 +147,43 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
 
     @Override
     public Result<?> sendCode(String phone) {
-        if (StrUtil.isBlank(phone)) {
-            log.warn("[管理员验证码] 手机号为空");
-            return Result.fail(AppMessages.AUTH_PHONE_REQUIRED);
-        }
+        return adminAuthService.sendCode(phone);
+    }
 
-        if (com.echo.utils.RegexUtils.isPhoneInvalid(phone)) {
-            log.warn("[管理员验证码] 手机号格式不合法 - phone:{}", phone);
-            return Result.fail(AppMessages.PHONE_FORMAT_ERROR);
-        }
-
-        // 验证码写在管理员自己的键空间里，与用户端验证码互不影响
-        String codeKey = RedisConstants.AdminAuth.CODE_KEY + phone;
-        String existingCode = stringRedisTemplate.opsForValue().get(codeKey);
-        if (StrUtil.isNotBlank(existingCode)) {
-            Long ttl = stringRedisTemplate.getExpire(codeKey, TimeUnit.SECONDS);
-            if (ttl != null && ttl > CODE_RESEND_INTERVAL_SECONDS) {
-                log.warn("[管理员验证码] 距上次发送不足{}秒，剩余:{}秒", CODE_RESEND_INTERVAL_SECONDS, ttl);
-                return Result.fail(AppMessages.format(AppMessages.AUTH_CODE_SEND_FREQUENT, Math.ceil(ttl / 60.0)));
-            }
-        }
-
-        // 只有已绑定管理员的手机号才真正下发，未绑定也返回同一句提示，避免探测号码归属
-        Admin admin = getOne(new QueryWrapper<Admin>().eq("phone", phone));
-        if (admin == null) {
-            log.warn("[管理员验证码] 手机号未绑定管理员账号，返回统一提示 - phone:{}", phone);
-            return Result.ok(AppMessages.AUTH_CODE_SEND_SUCCESS);
-        }
-
-        if (admin.getStatus() != null && admin.getStatus() == AdminStatus.DISABLED) {
-            log.warn("[管理员验证码] 账号已禁用，返回统一提示 - adminId:{}", admin.getId());
-            return Result.ok(AppMessages.AUTH_CODE_SEND_SUCCESS);
-        }
-
-        try {
-            String code = RandomStringUtils.randomNumeric(6);
-            stringRedisTemplate.opsForValue().set(
-                    codeKey, code, RedisConstants.AdminAuth.CODE_TTL, TimeUnit.SECONDS);
-
-            log.info("[管理员验证码] 下发成功 - adminId:{}, phone:{}, code:{}, TTL:{}秒",
-                    admin.getId(), phone, code, RedisConstants.AdminAuth.CODE_TTL);
-            log.info("[管理员验证码] 模拟短信：您的验证码为{}，{}秒内有效",
-                    code, RedisConstants.AdminAuth.CODE_TTL);
-
-            return Result.ok(AppMessages.AUTH_CODE_SEND_SUCCESS);
-        } catch (Exception e) {
-            log.error("[管理员验证码] 下发失败 - phone:{}, error:{}", phone, e.getMessage(), e);
-            return Result.fail(AppMessages.AUTH_CODE_SEND_FAIL);
-        }
+    @Override
+    public Result<?> createCaptcha() {
+        return adminAuthService.createCaptcha();
     }
 
     @Override
     public Result<?> login(AdminLoginDTO loginForm) {
-        if (loginForm == null) {
-            return Result.fail(AppMessages.AUTH_CREDENTIAL_REQUIRED);
-        }
-
-        String phone = loginForm.getPhone();
-        String password = loginForm.getPassword();
-        String code = loginForm.getCode();
-
-        if (StrUtil.isBlank(phone)) {
-            return Result.fail(AppMessages.AUTH_PHONE_REQUIRED);
-        }
-
-        boolean byPassword = StrUtil.isNotBlank(password);
-        if (!byPassword && StrUtil.isBlank(code)) {
-            return Result.fail(AppMessages.AUTH_CREDENTIAL_REQUIRED);
-        }
-
-        // 凭证按传输原值参与校验，编码与传输层由 HTTPS 负责
-
-        // 防爆破：密码与验证码共用同一个失败计数，任一方式失败都计入
-        String failKey = ADMIN_LOGIN_FAIL_KEY + phone;
-        if (isAdminLoginLocked(failKey)) {
-            log.warn("[管理员登录失败] 尝试次数过多已锁定: {}", phone);
-            return Result.fail(AppMessages.AUTH_ACCOUNT_OR_PASSWORD_ERROR);
-        }
-
-        Admin admin = getOne(new QueryWrapper<Admin>().eq("phone", phone));
-        if (admin == null) {
-            recordAdminLoginFail(failKey);
-            log.warn("[管理员登录失败] 手机号不存在: {}", phone);
-            return Result.fail(AppMessages.AUTH_ACCOUNT_OR_PASSWORD_ERROR);
-        }
-
-        if (admin.getStatus() != null && admin.getStatus() == AdminStatus.DISABLED) {
-            recordAdminLoginFail(failKey);
-            log.warn("[管理员登录失败] 账号已禁用: {}", phone);
-            return Result.fail(AppMessages.USER_ACCOUNT_DISABLED);
-        }
-
-        boolean credentialValid = byPassword
-                ? PasswordEncoder.matches(password, admin.getPassword())
-                : matchesLoginCode(phone, code);
-
-        if (!credentialValid) {
-            recordAdminLoginFail(failKey);
-            log.warn("[管理员登录失败] {} - adminId:{}, phone:{}",
-                    byPassword ? "密码错误" : "验证码错误或已过期", admin.getId(), phone);
-            return Result.fail(AppMessages.AUTH_ACCOUNT_OR_PASSWORD_ERROR);
-        }
-
-        // 登录成功：清失败计数，验证码一次性消费
-        stringRedisTemplate.delete(failKey);
-        stringRedisTemplate.delete(RedisConstants.AdminAuth.CODE_KEY + phone);
-
-        log.info("[管理员登录成功] adminId:{}, 登录方式:{}", admin.getId(), byPassword ? "密码" : "验证码");
-        return issueAdminSession(admin);
-    }
-
-    /**
-     * 判断管理员登录是否已被锁定
-     *
-     * @param failKey 失败计数键
-     * @return true=锁定中
-     */
-    private boolean isAdminLoginLocked(String failKey) {
-        String failCount = stringRedisTemplate.opsForValue().get(failKey);
-        if (failCount == null) {
-            return false;
-        }
-        try {
-            return Integer.parseInt(failCount) >= LOGIN_FAIL_MAX_ATTEMPTS;
-        } catch (NumberFormatException e) {
-            return false;
-        }
-    }
-
-    /**
-     * 校验管理员登录验证码
-     * <p>
-     * 只读校验，验证码在登录成功后统一删除，保证同一验证码只能完成一次登录。
-     *
-     * @param phone 手机号
-     * @param code  用户提交的验证码
-     * @return true=匹配
-     */
-    private boolean matchesLoginCode(String phone, String code) {
-        if (StrUtil.isBlank(code)) {
-            return false;
-        }
-        String cachedCode = stringRedisTemplate.opsForValue().get(RedisConstants.AdminAuth.CODE_KEY + phone);
-        if (StrUtil.isBlank(cachedCode)) {
-            log.warn("[管理员验证码] 验证码不存在或已过期 - phone:{}", phone);
-            return false;
-        }
-        return cachedCode.equals(code.trim());
-    }
-
-    /**
-     * 签发管理员会话
-     * <p>
-     * 写入登录令牌哈希、签发 CSRF Token，并组装前端判定角色所需的字段。
-     *
-     * @param admin 已通过凭证校验的管理员
-     * @return 登录响应
-     */
-    private Result<?> issueAdminSession(Admin admin) {
-        String token = UUID.randomUUID().toString().replace("-", "");
-
-        AdminDTO adminDTO = new AdminDTO();
-        BeanUtil.copyProperties(admin, adminDTO);
-
-        String tokenKey = LOGIN_ADMIN_KEY + token;
-        Map<String, Object> adminMap = BeanUtil.beanToMap(adminDTO, false, true);
-        // 将所有值转换为String类型，避免Redis序列化错误
-        Map<String, String> stringAdminMap = new HashMap<>();
-        adminMap.forEach((key, value) -> {
-            if (value != null) {
-                stringAdminMap.put(key, value.toString());
-            }
-        });
-        stringRedisTemplate.opsForHash().putAll(tokenKey, stringAdminMap);
-        stringRedisTemplate.expire(tokenKey, LOGIN_ADMIN_TTL, TimeUnit.SECONDS);
-
-        log.info("[管理员登录成功] adminId:{}, phone:{}, token:{}..., roleLevel:{}",
-                admin.getId(), admin.getPhone(), maskLoginToken(token), admin.getRoleLevel());
-
-        //返回token + 管理员基本信息（供前端判断角色权限）
-        Map<String, Object> loginResult = new HashMap<>();
-        loginResult.put("token", token);
-        loginResult.put("adminId", admin.getId());
-        loginResult.put("name", admin.getName());
-        loginResult.put("phone", admin.getPhone());
-        loginResult.put("roleLevel", admin.getRoleLevel());
-        loginResult.put("isSuperAdmin", admin.getRoleLevel() != null && admin.getRoleLevel() == AdminRoleLevel.SUPER_ADMIN);
-
-        String csrfToken = csrfTokenUtil.generateToken(
-                com.echo.utils.CsrfTokenUtil.SubjectRole.ADMIN, admin.getId());
-        loginResult.put("csrfToken", csrfToken);
-        log.info("[管理员登录] CSRF Token已生成 - adminId:{}, token:{}...", admin.getId(), csrfToken.substring(0, 8));
-
-        return Result.ok(loginResult);
-    }
-
-    /**
-     * 令牌日志脱敏：保留前 8 位
-     */
-    private String maskLoginToken(String token) {
-        return token != null && token.length() > 8 ? token.substring(0, 8) : token;
+        return adminAuthService.login(loginForm);
     }
 
     @Override
     public Result<?> logout() {
-        AdminDTO admin = UserHolder.getAdmin();
-        if (admin == null) {
-            return Result.fail(AppMessages.AUTH_NOT_LOGGED_IN);
-        }
-
-        String token = UserHolder.getToken();
-        if (StrUtil.isNotBlank(token)) {
-            String tokenKey = LOGIN_ADMIN_KEY + token;
-            stringRedisTemplate.delete(tokenKey);
-            log.info("[管理员登出成功] adminId:{}, token:{}", admin.getId(), token);
-        }
-
-        csrfTokenUtil.clearToken(com.echo.utils.CsrfTokenUtil.SubjectRole.ADMIN, admin.getId());
-        log.info("[管理员登出] CSRF Token已清理 - adminId:{}", admin.getId());
-
-        return Result.ok(AppMessages.AUTH_LOGOUT_SUCCESS);
+        return adminAuthService.logout();
     }
 
     @Override
     public Result<?> sendPasswordCode() {
-        AdminDTO admin = UserHolder.getAdmin();
-        if (admin == null) {
-            return Result.fail(AppMessages.AUTH_NOT_LOGGED_IN);
-        }
-
-        String phone = admin.getPhone();
-        if (StrUtil.isBlank(phone)) {
-            log.warn("[管理员修改密码] 手机号为空");
-            return Result.fail(AppMessages.AUTH_CODE_SEND_FAIL);
-        }
-
-        String codeKey = LOGIN_CODE_KEY + phone;
-        try {
-            String code = RandomStringUtils.randomNumeric(6);
-            stringRedisTemplate.opsForValue().set(codeKey, code, LOGIN_CODE_TTL, TimeUnit.SECONDS);
-
-            log.info("[管理员密码重置验证码] 发送成功，phone:{}, code:{}", phone, code);
-            log.info("[管理员密码重置验证码] 模拟短信：您的密码重置验证码为{}，{}秒内有效", code, LOGIN_CODE_TTL);
-
-            return Result.ok(AppMessages.PASSWORD_CODE_SEND_SUCCESS);
-        } catch (Exception e) {
-            log.error("[管理员密码重置验证码] 发送失败，phone:{}, error:{}", phone, e.getMessage(), e);
-            return Result.fail(AppMessages.AUTH_CODE_SEND_FAIL);
-        }
+        return adminAuthService.sendPasswordCode();
     }
 
     @Override
     public Result<?> changePassword(AdminChangePasswordDTO dto) {
-        AdminDTO admin = UserHolder.getAdmin();
-        if (admin == null) {
-            return Result.fail(AppMessages.AUTH_NOT_LOGGED_IN);
-        }
-
-        if (StrUtil.isBlank(dto.getOldPassword()) || StrUtil.isBlank(dto.getNewPassword())) {
-            return Result.fail(AppMessages.PASSWORD_EMPTY);
-        }
-
-        String oldPassword = dto.getOldPassword();
-        String newPassword = dto.getNewPassword();
-
-        Admin currentAdmin = getById(admin.getId());
-        if (currentAdmin == null) {
-            log.error("[管理员修改密码] 管理员不存在，adminId:{}", admin.getId());
-            return Result.fail(AppMessages.SYSTEM_BUSY);
-        }
-
-        if (!PasswordEncoder.matches(oldPassword, currentAdmin.getPassword())) {
-            log.warn("[管理员修改密码] 旧密码错误，adminId:{}", admin.getId());
-            return Result.fail(AppMessages.PASSWORD_OLD_ERROR);
-        }
-
-        if (java.util.Objects.equals(oldPassword, newPassword)) {
-            log.warn("[管理员修改密码] 新旧密码相同，adminId:{}", admin.getId());
-            return Result.fail(AppMessages.PASSWORD_SAME_AS_OLD);
-        }
-
-        if (StrUtil.isNotBlank(dto.getCode())) {
-            String codeKey = LOGIN_CODE_KEY + admin.getPhone();
-            String cachedCode = stringRedisTemplate.opsForValue().get(codeKey);
-            if (StrUtil.isBlank(cachedCode) || !cachedCode.equals(dto.getCode())) {
-                log.warn("[管理员修改密码] 验证码错误或已过期，adminId:{}", admin.getId());
-                return Result.fail(AppMessages.AUTH_CODE_INCORRECT);
-            }
-            stringRedisTemplate.delete(codeKey);
-        }
-
-        try {
-            String encodedPassword = PasswordEncoder.encode(newPassword);
-            currentAdmin.setPassword(encodedPassword);
-            currentAdmin.setUpdateTime(LocalDateTime.now());
-
-            updateById(currentAdmin);
-
-            String token = UserHolder.getToken();
-            if (StrUtil.isNotBlank(token)) {
-                String tokenKey = LOGIN_ADMIN_KEY + token;
-                stringRedisTemplate.delete(tokenKey);
-                log.info("[管理员修改密码] 已清除登录token，需要重新登录");
-            }
-
-            log.info("[管理员修改密码] 成功，adminId:{}, phone:{}", admin.getId(), admin.getPhone());
-            return Result.ok(AppMessages.PASSWORD_CHANGE_SUCCESS);
-        } catch (Exception e) {
-            log.error("[管理员修改密码] 失败，adminId:{}, error:{}", admin.getId(), e.getMessage(), e);
-            return Result.fail(AppMessages.PASSWORD_CHANGE_FAIL);
-        }
+        return adminAuthService.changePassword(dto);
     }
 
     @Override
     public Result<?> getAdminInfo() {
-        AdminDTO admin = UserHolder.getAdmin();
-        if (admin == null) {
-            return Result.fail(AppMessages.AUTH_NOT_LOGGED_IN);
-        }
-
-        Map<String, Object> result = new HashMap<>();
-        result.put("id", admin.getId());
-        result.put("userId", admin.getUserId());
-        result.put("name", admin.getName());
-        result.put("phone", admin.getPhone());
-        result.put("roleLevel", admin.getRoleLevel());
-        result.put("status", admin.getStatus());
-
-        log.debug("[管理] 获取当前管理员信息，adminId:{}", admin.getId());
-        return Result.ok(result);
+        return adminAuthService.getAdminInfo();
     }
 
     @Override
     public Result<?> initSuperAdminPassword(boolean authorizedByBootstrap) {
-        try {
-            if (!authorizedByBootstrap && !isSuperAdmin()) {
-                log.warn("[初始化] 非超级管理员尝试重置超管密码，操作被拒绝");
-                return Result.fail(AppMessages.PERMISSION_SUPER_ADMIN_ONLY);
-            }
-
-            Admin superAdmin = getOne(new QueryWrapper<Admin>()
-                    .eq("role_level", AdminRoleLevel.SUPER_ADMIN.getCode())
-                    .orderByAsc("id")
-                    .last("LIMIT 1"));
-            if (superAdmin == null) {
-                log.warn("[初始化] 库中不存在超级管理员账号，无法重置");
-                return Result.fail(AppMessages.ADMIN_SUPER_ADMIN_NOT_EXIST);
-            }
-
-            String rawPassword = generateTemporaryPassword();
-            superAdmin.setPassword(PasswordEncoder.encode(rawPassword));
-            superAdmin.setStatus(AdminStatus.NORMAL);
-            superAdmin.setUpdateTime(LocalDateTime.now());
-            updateById(superAdmin);
-
-            // 密码已变更：清掉该管理员的登录令牌与失败计数，强制重新认证
-            stringRedisTemplate.delete(ADMIN_LOGIN_FAIL_KEY + superAdmin.getPhone());
-            csrfTokenUtil.clearToken(
-                    com.echo.utils.CsrfTokenUtil.SubjectRole.ADMIN, superAdmin.getId());
-
-            log.warn("[初始化] 超级管理员密码已重置 - adminId:{}, phone:{}, 授权来源:{}",
-                    superAdmin.getId(), superAdmin.getPhone(),
-                    authorizedByBootstrap ? "引导令牌" : "已登录超管");
-
-            // 临时密码只在本次响应中出现一次，服务端不留明文
-            Map<String, Object> data = new HashMap<>();
-            data.put("adminId", superAdmin.getId());
-            data.put("phone", superAdmin.getPhone());
-            data.put("temporaryPassword", rawPassword);
-            data.put("notice", "临时密码仅在本次响应中返回，请登录后立即修改");
-
-            return Result.ok(data);
-        } catch (Exception e) {
-            log.error("[初始化] 更新超级管理员密码失败，error:{}", e.getMessage(), e);
-            return Result.fail(AppMessages.PASSWORD_UPDATE_FAIL_PREFIX + e.getMessage());
-        }
+        return adminAuthService.initSuperAdminPassword(authorizedByBootstrap);
     }
-
-    /**
-     * 生成临时密码
-     * <p>
-     * 12 位，同时包含大写字母、小写字母、数字与符号，满足
-     * {@link PasswordEncoder} 的长度与强度规则，避免重置出来的密码本身不合规。
-     *
-     * @return 临时密码明文
-     */
-    private String generateTemporaryPassword() {
-        String upper = RandomStringUtils.random(3, 65, 90, false, false);
-        String lower = RandomStringUtils.random(5, 97, 122, false, false);
-        String digits = RandomStringUtils.random(3, 48, 57, false, false);
-        String symbols = "@#%&*";
-        String seed = upper + lower + digits + symbols.charAt(java.util.concurrent.ThreadLocalRandom.current().nextInt(symbols.length()));
-
-        char[] chars = seed.toCharArray();
-        java.util.concurrent.ThreadLocalRandom random = java.util.concurrent.ThreadLocalRandom.current();
-        for (int i = chars.length - 1; i > 0; i--) {
-            int j = random.nextInt(i + 1);
-            char tmp = chars[i];
-            chars[i] = chars[j];
-            chars[j] = tmp;
-        }
-        return new String(chars);
-    }
-
-    // ==================== 演出管理 ====================
 
     @Override
     public Result<?> listShows(String name, Long id, Integer status, Integer typeId,
@@ -591,7 +232,7 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
     @Override
     public Result<?> clearShowCache() {
         try {
-            Set<String> keys = stringRedisTemplate.keys(CACHE_SHOW_KEY + "*");
+            Set<String> keys = com.echo.utils.RedisScanUtils.scan(stringRedisTemplate, CACHE_SHOW_KEY + "*");
             if (keys != null && !keys.isEmpty()) {
                 long deleted = stringRedisTemplate.delete(keys);
                 log.info("[管理-清除缓存] 成功删除 {} 个演出缓存", deleted);
@@ -686,9 +327,11 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                 String cacheKey = CACHE_SHOW_KEY + show.getId();
                 stringRedisTemplate.delete(cacheKey);
                 log.info("[创建演出] 已清除缓存 - showId:{}", show.getId());
-            } catch (Exception e) {
+            
+} catch (Exception e) {
                 log.warn("[创建演出] 清除缓存失败 - error:{}", e.getMessage());
             }
+
 
             return Result.ok(show.getId());
         } else {
@@ -818,6 +461,14 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
         }
 
         showService.updateById(show);
+        // 同步失效演出缓存（详情/列表），避免 updateShow 后前端长时间读到旧缓存
+        try {
+            if (showCacheInvalidator != null) {
+                showCacheInvalidator.invalidateAfterCommit(show.getId());
+            }
+        } catch (Exception cacheEx) {
+            log.warn("[管理] 更新演出后失效缓存异常，不影响主更新，showId:{}, error:{}", show.getId(), cacheEx.getMessage());
+        }
         log.info("[管理] 更新演出成功，showId:{}, status:{}", show.getId(), show.getStatus());
         return Result.ok();
     }
@@ -871,9 +522,11 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                 }
             }
             log.info("[管理] 删除演出成功并已刷新{}个关联票种的用户端缓存，showId:{}", relatedTickets.size(), id);
-        } catch (Exception cacheEx) {
+        
+} catch (Exception cacheEx) {
             log.warn("[管理] 删除演出成功但刷新用户端缓存失败（不影响主流程），showId:{}, error:{}", id, cacheEx.getMessage());
         }
+
 
         log.info("[管理] 删除演出并清除缓存，showId:{}, 锁定票种数:{}", id, relatedTickets.size());
         return Result.ok();
@@ -1160,19 +813,24 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                 ticketService.refreshTicketCache(ticket.getShowId());
                 log.info("[管理] 创建票种成功并已刷新用户端缓存，ticketId:{}, showId:{}",
                     ticket.getId(), ticket.getShowId());
-            } catch (Exception cacheEx) {
+            
+} catch (Exception cacheEx) {
                 log.warn("[管理] 创建票种成功但刷新用户端缓存失败（不影响主流程），ticketId:{}, showId:{}, error:{}",
                     ticket.getId(), ticket.getShowId(), cacheEx.getMessage());
             }
+
 
             //  刷新该演出的平均票价
             refreshShowAvgPrice(ticket.getShowId());
 
             return Result.ok(ticket.getId());
-        } catch (Exception e) {
+        
+} catch (Exception e) {
+            markRollbackOnly();
             log.error("[管理] 创建票种失败，error:{}", e.getMessage(), e);
             return Result.fail(AppMessages.TICKET_CREATE_FAIL_PREFIX + e.getMessage());
         }
+
     }
 
     @Override
@@ -1193,9 +851,11 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                 log.info("[管理] 幂等命中，直接返回缓存结果，idempotencyKey:{}", idempotencyKey);
                 try {
                     return objectMapper.readValue(cachedResult, com.echo.dto.Result.class);
-                } catch (Exception e) {
+                
+} catch (Exception e) {
                     log.warn("[管理] 幂等缓存解析失败，继续正常处理，error:{}", e.getMessage());
                 }
+
             }
         }
 
@@ -1293,7 +953,8 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                     }
 
                     log.info("[管理] 座位生成成功，ticketId:{}, 座位数:{}", newTicketId, totalSeatsGenerated);
-                } catch (Exception seatEx) {
+                
+} catch (Exception seatEx) {
                     log.error("[管理] 座位生成失败，整个操作将回滚，ticketId:{}, error:{}",
                         newTicketId, seatEx.getMessage(), seatEx);
                     throw new com.echo.exception.BusinessException(
@@ -1301,6 +962,7 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                             org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR,
                             seatEx);
                 }
+
             }
 
             // 6. 清除缓存
@@ -1308,9 +970,11 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
             try {
                 ticketService.refreshTicketCache(dto.getShowId());
                 log.info("[管理] 已刷新用户端缓存，showId:{}", dto.getShowId());
-            } catch (Exception cacheEx) {
+            
+} catch (Exception cacheEx) {
                 log.warn("[管理] 刷新用户端缓存失败（不影响主流程），error:{}", cacheEx.getMessage());
             }
+
 
             refreshShowAvgPrice(dto.getShowId());
 
@@ -1351,20 +1015,25 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                         java.util.concurrent.TimeUnit.HOURS
                     );
                     log.info("[管理] 幂等结果已缓存，key:{}, 过期时间:24小时", idempotencyKey);
-                } catch (Exception cacheEx) {
+                
+} catch (Exception cacheEx) {
                     log.warn("[管理] 幂等结果缓存失败（不影响主流程），error:{}", cacheEx.getMessage());
                 }
+
             }
 
             return finalResult;
 
-        } catch (Exception e) {
+        
+} catch (Exception e) {
+            markRollbackOnly();
             log.error("[管理] 事务性创建失败，已自动回滚，error:{}", e.getMessage(), e);
-            if (e.getMessage().contains("座位生成失败")) {
+            if (e.getMessage() != null && e.getMessage().contains("座位生成失败")) {
                 return Result.fail(e.getMessage());
             }
             return Result.fail(AppMessages.TICKET_CREATE_FAIL_PREFIX + e.getMessage());
         }
+
     }
 
     @Override
@@ -1429,10 +1098,12 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
             impl.refreshSeckillStockToRedis(seckillTicket.getTicketId(), seckillTicket.getStock());
             log.info("[管理] Redis库存已同步，ticketId:{}, 旧库存:{} → 新库存:{}",
                 seckillTicket.getTicketId(), oldStock, seckillTicket.getStock());
-        } catch (Exception e) {
+        
+} catch (Exception e) {
             log.error("[管理] Redis库存同步失败（不影响主流程），ticketId:{}, error:{}",
                 seckillTicket.getTicketId(), e.getMessage());
         }
+
 
         log.info("[管理] 更新秒杀票成功，ticketId:{}", seckillTicket.getTicketId());
 
@@ -1481,10 +1152,13 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                 return lockResult;
             }
 
-        } catch (RuntimeException e) {
+        
+} catch (RuntimeException e) {
+            markRollbackOnly();
             log.error("[管理] 验证失败, ticketId:{}, error:{}", ticket.getId(), e.getMessage());
             return Result.fail(e.getMessage());
         }
+
 
         // 关键修复：如果不是明确要修改showId，强制使用数据库值覆盖请求值
         if (!explicitShowIdChange) {
@@ -1558,19 +1232,24 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                 ticketService.refreshTicketCache(ticket.getShowId());
                 log.info("[管理] 更新票种成功并已刷新用户端缓存，ticketId:{}, showId:{}",
                     ticket.getId(), ticket.getShowId());
-            } catch (Exception cacheEx) {
+            
+} catch (Exception cacheEx) {
                 log.warn("[管理] 更新票种成功但刷新用户端缓存失败（不影响主流程），ticketId:{}, showId:{}, error:{}",
                     ticket.getId(), ticket.getShowId(), cacheEx.getMessage());
             }
+
 
             // 刷新该演出的平均票价（票价可能被修改）
             refreshShowAvgPrice(ticket.getShowId());
 
             return Result.ok();
-        } catch (Exception e) {
+        
+} catch (Exception e) {
+            markRollbackOnly();
             log.error("[管理] 更新票种失败，error:{}", e.getMessage(), e);
             return Result.fail(AppMessages.TICKET_UPDATE_FAIL_PREFIX + e.getMessage());
         }
+
     }
 
     /**
@@ -1753,10 +1432,13 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
             } else {
                 log.debug("[管理] [OK] 票种无已售订单，允许删除，ticketId:{}, soldCount:{}", id, soldCount);
             }
-        } catch (Exception e) {
+        
+} catch (Exception e) {
+            markRollbackOnly();
             log.error("[管理] [FAIL] 检查已售订单数失败，为安全起见禁止删除，ticketId:{}, error:{}", id, e.getMessage());
             return Result.fail(AppMessages.ADMIN_TICKET_DELETE_VERIFY_FAIL);
         }
+
 
         // 删除前记录信息用于清除缓存
         Long showId = ticket.getShowId();
@@ -1771,10 +1453,12 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
         try {
             ticketService.refreshTicketCache(showId);
             log.info("[管理] 删除票种成功并已刷新用户端缓存，ticketId:{}, showId:{}", id, showId);
-        } catch (Exception cacheEx) {
+        
+} catch (Exception cacheEx) {
             log.warn("[管理] 删除票种成功但刷新用户端缓存失败（不影响主流程），ticketId:{}, showId:{}, error:{}",
                 id, showId, cacheEx.getMessage());
         }
+
 
         // 刷新该演出的平均票价（票种被删除，均价需要重新计算）
         refreshShowAvgPrice(showId);
@@ -1809,7 +1493,7 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
             };
 
             // 简单方案：直接删除所有admin:tickets开头的缓存
-            Set<String> keys = stringRedisTemplate.keys("admin:tickets:*");
+            Set<String> keys = com.echo.utils.RedisScanUtils.scan(stringRedisTemplate, "admin:tickets:*");
             if (!keys.isEmpty()) {
                 long deletedCount = stringRedisTemplate.delete(keys);
                 log.info("[管理] 座位生成成功，已清除{}个票务列表缓存", deletedCount);
@@ -1852,226 +1536,12 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
 
     @Override
     public Result<?> listOrders(Integer status, String keyword, String userName, com.echo.dto.PageQuery pageQuery) {
-        if (!isAdmin()) {
-            return Result.fail(AppMessages.PERMISSION_ADMIN_REQUIRED);
-        }
-
-        // 缓存键必须覆盖所有影响结果的查询维度（含每页条数），
-        // 否则先以 size=10 落缓存后，size=50 的请求会拿到同一份结果
-        String cacheKey = String.format("admin:orders:%d:%s:%d:%d:%s:%s",
-                status != null ? status : -1,
-                keyword != null ? keyword : "",
-                pageQuery.getCurrent(),
-                pageQuery.getSize(),
-                pageQuery.getSortBy() != null ? pageQuery.getSortBy() : "",
-                pageQuery.getSortOrder() != null ? pageQuery.getSortOrder() : "");
-
-        try {
-            String cachedJson = stringRedisTemplate.opsForValue().get(cacheKey);
-            if (cachedJson != null && !cachedJson.isEmpty()) {
-                log.debug("[管理] 从缓存获取订单列表，key:{}", cacheKey);
-                return Result.ok(com.alibaba.fastjson.JSON.parseObject(cachedJson, Map.class));
-            }
-        } catch (Exception e) {
-            log.warn("[管理] 缓存读取失败，将查询数据库，error:{}", e.getMessage());
-        }
-
-        QueryWrapper<TicketOrder> wrapper = new QueryWrapper<>();
-        if (status != null) {
-            wrapper.eq("status", status);
-        }
-        if (keyword != null && !keyword.isBlank()) {
-            try {
-                wrapper.eq("id", Long.valueOf(keyword))
-                        .or()
-                        .eq("user_id", Long.valueOf(keyword));
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        if (userName != null && !userName.isBlank()) {
-            QueryWrapper<User> userQuery = new QueryWrapper<>();
-            userQuery.like("nick_name", userName);
-            List<User> users = userService.list(userQuery);
-            if (!users.isEmpty()) {
-                List<Long> userIds = users.stream().map(User::getId).toList();
-                wrapper.in("user_id", userIds);
-            } else {
-                wrapper.apply("1=0");
-            }
-        }
-
-        // 使用 PageQuery 的排序参数
-        String sortBy = pageQuery.getSortBy();
-        String sortOrder = pageQuery.getSortOrder();
-
-        if (sortBy != null && !sortBy.isBlank()) {
-            boolean asc = "asc".equalsIgnoreCase(sortOrder);
-            switch (sortBy) {
-                case "id":
-                    wrapper.orderBy(true, asc, "id");
-                    break;
-                case "userId":
-                    wrapper.orderBy(true, asc, "user_id");
-                    break;
-                case "status":
-                    wrapper.orderBy(true, asc, "status");
-                    break;
-                case "createTime":
-                    wrapper.orderBy(true, asc, "create_time");
-                    break;
-                case "payTime":
-                    wrapper.orderBy(true, asc, "pay_time");
-                    break;
-                default:
-                    wrapper.orderByDesc("create_time");
-                    break;
-            }
-        } else {
-            wrapper.orderByDesc("create_time");
-        }
-
-        // 使用 PageQuery 创建分页对象
-        Page<TicketOrder> page = ticketOrderService.page(pageQuery.toTypedPage(), wrapper);
-
-        List<TicketOrder> orders = page.getRecords();
-
-        List<Map<String, Object>> enrichedRecords = enrichOrderRecords(orders);
-
-        // 使用 PageResult 统一返回格式
-        com.echo.dto.PageResult<Map<String, Object>> result =
-                com.echo.dto.PageResult.of(enrichedRecords, page.getTotal(),
-                        (int) page.getCurrent(), (int) page.getSize());
-
-        try {
-            stringRedisTemplate.opsForValue().set(cacheKey,
-                    com.alibaba.fastjson.JSON.toJSONString(result),
-                    3, java.util.concurrent.TimeUnit.MINUTES);
-            log.debug("[管理] 订单列表已缓存，key:{}, TTL:3分钟", cacheKey);
-        } catch (Exception e) {
-            log.warn("[管理] 缓存写入失败，不影响业务，error:{}", e.getMessage());
-        }
-
-        return Result.ok(result);
+        return adminOrderQueryService.listOrders(status, keyword, userName, pageQuery);
     }
 
     @Override
     public Result<?> getOrderDetail(Long orderId) {
-        if (!isAdmin()) {
-            return Result.fail(AppMessages.PERMISSION_ADMIN_REQUIRED);
-        }
-
-        TicketOrder order = ticketOrderService.getById(orderId);
-        if (order == null) {
-            log.warn("[管理] 订单详情查询失败，订单不存在，orderId:{}", orderId);
-            return Result.fail(AppMessages.ORDER_NOT_EXIST);
-        }
-
-        Map<String, Object> detail = enrichOrderRecords(List.of(order)).get(0);
-
-        log.info("[管理] 订单详情查询成功，orderId:{}, userId:{}", orderId, order.getUserId());
-        return Result.ok(detail);
-    }
-
-    /**
-     * 将订单实体装配为管理端展示结构（合并用户、票种、演出信息，并按状态输出核销码）
-     *
-     * @param orders 订单实体列表
-     * @return 装配后的展示数据，顺序与入参一致
-     */
-    private List<Map<String, Object>> enrichOrderRecords(List<TicketOrder> orders) {
-        List<Long> userIds = orders.stream()
-                .map(TicketOrder::getUserId)
-                .filter(Objects::nonNull)
-                .distinct()
-                .toList();
-        Map<Long, User> userMap = userIds.isEmpty() ? Collections.emptyMap()
-                : userService.listByIds(userIds).stream()
-                        .collect(Collectors.toMap(User::getId, u -> u));
-
-        List<Long> ticketIds = orders.stream()
-                .map(TicketOrder::getTicketId)
-                .filter(Objects::nonNull)
-                .distinct()
-                .toList();
-        Map<Long, Ticket> ticketMap = ticketIds.isEmpty() ? Collections.emptyMap()
-                : ticketService.listByIds(ticketIds).stream()
-                        .collect(Collectors.toMap(Ticket::getId, t -> t));
-        Map<Long, SeckillTicket> seckillTicketMap = ticketIds.isEmpty() ? Collections.emptyMap()
-                : seckillTicketService.listByIds(ticketIds).stream()
-                        .collect(Collectors.toMap(SeckillTicket::getTicketId, st -> st));
-
-        Set<Long> showIdSet = new HashSet<>();
-        ticketMap.values().forEach(t -> { if (t.getShowId() != null) { showIdSet.add(t.getShowId()); } });
-        seckillTicketMap.values().forEach(st -> {
-            Ticket linked = ticketMap.get(st.getTicketId());
-            if (linked != null && linked.getShowId() != null) { showIdSet.add(linked.getShowId()); }
-        });
-        Map<Long, Show> showMap = showIdSet.isEmpty() ? Collections.emptyMap()
-                : showService.listByIds(showIdSet).stream()
-                        .collect(Collectors.toMap(Show::getId, s -> s));
-
-        List<Map<String, Object>> enrichedRecords = orders.stream().map(order -> {
-            Map<String, Object> map = new HashMap<>();
-            map.put("id", order.getId());
-            map.put("userId", order.getUserId());
-            map.put("ticketId", order.getTicketId());
-            map.put("payType", order.getPayType());
-            map.put("status", order.getStatus());
-            map.put("createTime", order.getCreateTime());
-            map.put("payTime", order.getPayTime());
-            map.put("useTime", order.getUseTime());
-            map.put("refundTime", order.getRefundTime());
-
-            // 返回核销码（仅已支付及以上的订单）
-            if (OrderStatus.isPostPayment(order.getStatus()) && order.getVerificationCode() != null) {
-                map.put("verificationCode", order.getVerificationCode());
-                log.debug("[管理端] 订单核销码 - orderId:{}, code:{}", order.getId(), order.getVerificationCode());
-            }
-
-            User user = userMap.get(order.getUserId());
-            map.put("userName", user != null ? user.getNickName() : "未知用户");
-
-            try {
-                Ticket ticket = ticketMap.get(order.getTicketId());
-                if (ticket != null) {
-                    map.put("ticketTitle", ticket.getTitle());
-                    map.put("payValue", ticket.getPayValue());
-                    map.put("actualValue", ticket.getActualValue());
-                    Show show = showMap.get(ticket.getShowId());
-                    map.put("showName", show != null ? show.getName() : "");
-                } else {
-                    SeckillTicket seckillTicket = seckillTicketMap.get(order.getTicketId());
-                    if (seckillTicket != null) {
-                        Ticket seckillLinkedTicket = ticketMap.get(seckillTicket.getTicketId());
-                        if (seckillLinkedTicket != null) {
-                            map.put("ticketTitle", seckillLinkedTicket.getTitle());
-                            map.put("payValue", seckillLinkedTicket.getPayValue());
-                            map.put("actualValue", seckillLinkedTicket.getActualValue());
-                            Show show = showMap.get(seckillLinkedTicket.getShowId());
-                            map.put("showName", show != null ? show.getName() : "");
-                        } else {
-                            map.put("ticketTitle", "秒杀票");
-                            map.put("payValue", 0);
-                            map.put("actualValue", 0);
-                            map.put("showName", "");
-                        }
-                    } else {
-                        map.put("ticketTitle", "未知票种");
-                        map.put("payValue", 0);
-                        map.put("actualValue", 0);
-                        map.put("showName", "");
-                    }
-                }
-            } catch (Exception e) {
-                map.put("ticketTitle", "未知票种");
-                map.put("payValue", 0);
-                map.put("actualValue", 0);
-                map.put("showName", "");
-            }
-
-            return map;
-        }).toList();
-        return enrichedRecords;
+        return adminOrderQueryService.getOrderDetail(orderId);
     }
 
     @Override
@@ -2084,136 +1554,12 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
 
     @Override
     public Result<?> dashboard() {
-        if (!isAdmin()) {
-            return Result.fail(AppMessages.PERMISSION_ADMIN_REQUIRED);
-        }
-
-        Map<String, Object> baseStats = getBaseStatistics();
-        long todayOrderCount = getTodayOrderCount();
-        List<Map<String, Object>> topShows = getTopShowsBySales();
-
-        Map<String, Object> result = new HashMap<>(baseStats);
-        result.put("todayOrderCount", todayOrderCount);
-        result.put("topShows", topShows);
-        return Result.ok(result);
-    }
-
-    private Map<String, Object> getBaseStatistics() {
-        Map<String, Object> stats = new HashMap<>();
-        stats.put("showCount", showService.count());
-        stats.put("ticketCount", ticketService.count());
-        stats.put("orderCount", ticketOrderService.count());
-        stats.put("userCount", userService.count());
-        return stats;
-    }
-
-    private long getTodayOrderCount() {
-        QueryWrapper<TicketOrder> todayQuery = new QueryWrapper<>();
-        todayQuery.ge("create_time", LocalDateTime.now().withHour(0).withMinute(0).withSecond(0));
-        return ticketOrderService.count(todayQuery);
-    }
-
-    private List<Map<String, Object>> getTopShowsBySales() {
-        QueryWrapper<TicketOrder> queryWrapper = new QueryWrapper<>();
-        queryWrapper.in("status", 2, 3)
-                .select("ticket_id, COUNT(*) as sales_count")
-                .groupBy("ticket_id")
-                .orderByDesc("sales_count")
-                .last("LIMIT 10");
-
-        List<Map<String, Object>> dbResult = ticketOrderService.listMaps(queryWrapper);
-
-        return dbResult.stream().map(row -> {
-            Map<String, Object> map = new HashMap<>();
-            Object ticketIdObj = row.get("ticket_id");
-            Long ticketId = ticketIdObj instanceof Number ? ((Number) ticketIdObj).longValue() : null;
-
-            map.put("ticketId", ticketId);
-            map.put("count", row.get("sales_count"));
-
-            if (ticketId != null) {
-                try {
-                    Ticket ticket = ticketService.getById(ticketId);
-                    if (ticket != null) {
-                        map.put("ticketTitle", ticket.getTitle());
-                        Show show = showService.getById(ticket.getShowId());
-                        map.put("showName", show != null ? show.getName() : "未知演出");
-                    } else {
-                        map.put("ticketTitle", "未知票种");
-                        map.put("showName", "未知演出");
-                    }
-                } catch (Exception ex) {
-                    map.put("ticketTitle", "未知票种");
-                    map.put("showName", "未知演出");
-                }
-            } else {
-                map.put("ticketTitle", "未知票种");
-                map.put("showName", "未知演出");
-            }
-
-            return map;
-        }).toList();
+        return adminOrderQueryService.dashboard();
     }
 
     @Override
     public Result<?> exportOrders(Integer status) {
-        if (!isAdmin()) {
-            return Result.fail(AppMessages.PERMISSION_ADMIN_REQUIRED);
-        }
-
-        final int MAX_EXPORT_LIMIT = 10000;
-
-        QueryWrapper<TicketOrder> query = new QueryWrapper<>();
-        if (status != null) {
-            query.eq("status", status);
-        }
-        query.orderByDesc("create_time");
-
-        long totalCount = ticketOrderService.count(query);
-
-        if (totalCount > MAX_EXPORT_LIMIT) {
-            log.warn("[管理] [导出限制] 订单总数{}超过最大导出限制{}，已自动截断",
-                    totalCount, MAX_EXPORT_LIMIT);
-
-            Map<String, Object> limitWarning = new HashMap<>();
-            limitWarning.put("success", true);
-            limitWarning.put("message", String.format(
-                    "订单总数 %d 条超过单次导出上限 %d 条，已自动截断为最近 %d 条数据。如需导出全部数据，请按状态分批导出。",
-                    totalCount, MAX_EXPORT_LIMIT, MAX_EXPORT_LIMIT));
-            limitWarning.put("total_count", totalCount);
-            limitWarning.put("exported_count", MAX_EXPORT_LIMIT);
-            limitWarning.put("limit_reached", true);
-
-            Page<TicketOrder> page = new Page<>(1, MAX_EXPORT_LIMIT);
-            Page<TicketOrder> orderPage = ticketOrderService.page(page, query);
-
-            limitWarning.put("data", buildCsvContent(orderPage.getRecords()));
-            return Result.ok(limitWarning);
-        }
-
-        List<TicketOrder> orders = ticketOrderService.list(query);
-        log.info("[管理] 导出订单数据，共{}条（未超限）", orders.size());
-
-        return Result.ok(buildCsvContent(orders));
-    }
-
-    private String buildCsvContent(List<TicketOrder> orders) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("订单ID,用户ID,票种ID,支付方式,状态,创建时间,支付时间,核销时间,退款时间\n");
-
-        for (TicketOrder o : orders) {
-            sb.append(o.getId()).append(",")
-                    .append(o.getUserId()).append(",")
-                    .append(o.getTicketId()).append(",")
-                    .append(o.getPayType() != null ? o.getPayType() : "").append(",")
-                    .append(o.getStatus() != null ? o.getStatus() : "").append(",")
-                    .append(o.getCreateTime() != null ? o.getCreateTime() : "").append(",")
-                    .append(o.getPayTime() != null ? o.getPayTime() : "").append(",")
-                    .append(o.getUseTime() != null ? o.getUseTime() : "").append(",")
-                    .append(o.getRefundTime() != null ? o.getRefundTime() : "").append("\n");
-        }
-
-        return sb.toString();
+        return adminOrderQueryService.exportOrders(status);
     }
 
     // ==================== 员工管理 ====================
@@ -2391,8 +1737,16 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
             wrapper.orderByDesc("create_time");
         }
 
-        int actualPageSize = (pageSize != null && pageSize > 0) ? pageSize : 20;
-        Page<User> page = userService.page(new Page<>(current, actualPageSize), wrapper);
+        int actualPageSize = (pageSize != null && pageSize > 0) ? Math.min(pageSize, 100) : 20;
+        long actualCurrent = (current != null && current > 0) ? current : 1L;
+        Page<User> page = userService.page(new Page<>(actualCurrent, actualPageSize), wrapper);
+        // 严禁把 BCrypt 密码哈希返回给前端；手机号按接口契约脱敏
+        for (User u : page.getRecords()) {
+            u.setPassword(null);
+            if (StrUtil.isNotBlank(u.getPhone()) && u.getPhone().length() >= 7) {
+                u.setPhone(u.getPhone().substring(0, 3) + "****" + u.getPhone().substring(u.getPhone().length() - 4));
+            }
+        }
         return Result.ok(page);
     }
 
@@ -2405,6 +1759,7 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
         if (user == null) {
             return Result.fail(AppMessages.USER_NOT_EXIST);
         }
+        user.setPassword(null);
         UserInfo userInfo = userInfoService.getById(userId);
         Map<String, Object> result = new HashMap<>();
         result.put("user", user);
@@ -2463,7 +1818,7 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
     private void clearTicketCache(Long showId) {
         try {
             // 删除所有票种相关的缓存
-            Set<String> keys = stringRedisTemplate.keys("admin:tickets:*");
+            Set<String> keys = com.echo.utils.RedisScanUtils.scan(stringRedisTemplate, "admin:tickets:*");
             if (!keys.isEmpty()) {
                 stringRedisTemplate.delete(keys);
                 log.debug("[缓存清除] 已清除 {} 个票种缓存", keys.size());
@@ -2472,7 +1827,7 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
             // 如果有showId，也尝试删除更精确的key模式
             if (showId != null) {
                 String pattern = String.format("admin:tickets:%d:*", showId);
-                keys = stringRedisTemplate.keys(pattern);
+                keys = com.echo.utils.RedisScanUtils.scan(stringRedisTemplate, pattern);
                 if (!keys.isEmpty()) {
                     stringRedisTemplate.delete(keys);
                     log.debug("[缓存清除] 已清除演出{}的 {} 个票种缓存", showId, keys.size());
@@ -2578,11 +1933,13 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                             log.warn("[批量操作] 不支持的操作类型 - id:{}, operation:{}", id, operation.name());
                     }
 
-                } catch (Exception e) {
+                
+} catch (Exception e) {
                     failCount++;
                     failedIds.add(String.valueOf(id));
                     log.error("[批量操作] 演出操作失败 - id:{}, error:{}", id, e.getMessage(), e);
                 }
+
             }
 
             long durationMs = System.currentTimeMillis() - startTime;
@@ -2610,7 +1967,8 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
 
             return Result.ok(result);
 
-        } catch (Exception e) {
+        
+} catch (Exception e) {
             long durationMs = System.currentTimeMillis() - startTime;
 
             // 更新日志为失败状态（如果日志记录成功的话）
@@ -2625,6 +1983,7 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
             log.error("[批量操作] 演出操作异常 - error:{}", e.getMessage(), e);
             throw e; // 重新抛出异常，让事务回滚
         }
+
     }
 
     @Override
@@ -2708,11 +2067,13 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                         failedIds.add(String.valueOf(id));
                 }
 
-            } catch (Exception e) {
+            
+} catch (Exception e) {
                 failCount++;
                 failedIds.add(String.valueOf(id));
                 log.error("[批量操作] 票种操作失败 - id:{}, error:{}", id, e.getMessage(), e);
             }
+
         }
 
         // 清除相关缓存
@@ -2774,11 +2135,13 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                                     failedIds.add(orderId + "(" + errorMsg + ")");
                                     log.warn("[批量操作] 审批退款返回失败 - orderId:{}, error:{}", orderId, errorMsg);
                                 }
-                            } catch (Exception ex) {
+                            
+} catch (Exception ex) {
                                 failCount++;
                                 failedIds.add(orderId + "(异常:" + ex.getMessage() + ")");
                                 log.error("[批量操作] 审批退款异常 - orderId:{}", orderId, ex);
                             }
+
                         } else if (OrderStatus.REFUNDED.getCode() == order.getStatus()) {
                             // 已退款的订单视为成功（幂等处理）
                             successCount++;
@@ -2817,9 +2180,11 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                                     // 替代原先from硬编码为6的手工构建）
                                     applicationEventPublisher.publishEvent(rejectStateResult.getEvent());
                                     log.info("[批量操作] 已发布 OrderRefRejectEvent - orderId:{}, ticketId:{}", orderId, order.getTicketId());
-                                } catch (Exception eventEx) {
+                                
+} catch (Exception eventEx) {
                                     log.warn("[批量操作] 发布领域事件失败（不影响主流程） - orderId:{}, error:{}", orderId, eventEx.getMessage());
                                 }
+
 
                                 try {
                                     Long userId = order.getUserId();
@@ -2847,9 +2212,11 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                                                 }
                                             }
                                     );
-                                } catch (Exception notifyEx) {
+                                
+} catch (Exception notifyEx) {
                                     log.warn("[批量操作] 拒绝退款通知发送失败 - orderId:{}, error:{}", orderId, notifyEx.getMessage());
                                 }
+
                             } else {
                                 failCount++;
                                 failedIds.add(orderId + "(" + rejectStateResult.getErrorMessage() + ")");
@@ -2867,11 +2234,13 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                         failedIds.add(String.valueOf(orderId));
                 }
 
-            } catch (Exception e) {
+            
+} catch (Exception e) {
                 failCount++;
                 failedIds.add(String.valueOf(orderId));
                 log.error("[batchOperation] 订单操作失败 - orderId:{}, error:{}", orderId, e.getMessage(), e);
             }
+
         }
 
         log.info("[批量操作] 订单操作完成 - operation:{}, total:{}, success:{}, fail:{}",
@@ -2932,9 +2301,11 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                                 (reason != null ? "\n原因：" + reason : ""));
                             msg.setType(NotificationType.PAYMENT_SUCCESS); // 支付成功通知类型
                             rocketMQTemplate.convertAndSend(MqConstants.NOTIFICATION_TOPIC, MessageBuilder.withPayload(msg).build());
-                        } catch (Exception notifyEx) {
+                        
+} catch (Exception notifyEx) {
                             log.warn("[批量操作] 发送禁用通知失败 - userId:{}, error:{}", userId, notifyEx.getMessage());
                         }
+
                         break;
 
                     default:
@@ -2942,11 +2313,13 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
                         failedIds.add(String.valueOf(userId));
                 }
 
-            } catch (Exception e) {
+            
+} catch (Exception e) {
                 failCount++;
                 failedIds.add(String.valueOf(userId));
                 log.error("[批量操作] 用户操作失败 - userId:{}, error:{}", userId, e.getMessage(), e);
             }
+
         }
 
         log.info("[批量操作] 用户操作完成 - operation:{}, reason:{}, total:{}, success:{}, fail:{}",
@@ -2963,27 +2336,14 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
     /**
      * 记录管理员登录失败次数（防爆破），原子操作（S8修复：INCR+EXPIRE在Lua内原子执行）
      */
-    private void recordAdminLoginFail(String failKey) {
-        try {
-            stringRedisTemplate.execute(
-                    atomicCounterScript,
-                    java.util.Collections.singletonList(failKey),
-                    String.valueOf(LOGIN_FAIL_LOCK_TTL * 60)
-            );
-        } catch (Exception e) {
-            log.warn("[管理员登录失败计数] 原子计数器异常:{}", e.getMessage());
-        }
-    }
-
     /**
      * 将指定用户的所有登录Token踢下线（禁用用户/批量禁用时调用）
      * 按 login:token:* 前缀匹配，检查 Hash 中 id 字段过滤目标用户。
-     * 注意：项目 spring-data-redis 2.3.0 无 scan() API，此处用 keys()；
      * 生产环境 token 量极大时应升级依赖后改用 SCAN 避免阻塞 Redis。
      */
     private void kickUserTokens(Long userId) {
         try {
-            Set<String> keys = stringRedisTemplate.keys(LOGIN_USER_KEY + "*");
+            Set<String> keys = com.echo.utils.RedisScanUtils.scan(stringRedisTemplate, LOGIN_USER_KEY + "*");
             if (keys == null || keys.isEmpty()) {
                 return;
             }
@@ -3074,4 +2434,15 @@ public class AdminServiceImpl extends ServiceImpl<AdminMapper, Admin> implements
             // 不抛异常，不影响主流程
         }
     }
+
+    private void markRollbackOnly() {
+        try {
+            if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+                org.springframework.transaction.interceptor.TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            }
+        } catch (Exception ex) {
+            log.warn("[事务] 标记回滚失败: {}", ex.getMessage());
+        }
+    }
+
 }

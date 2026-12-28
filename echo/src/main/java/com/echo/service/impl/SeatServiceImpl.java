@@ -39,9 +39,6 @@ public class SeatServiceImpl extends ServiceImpl<SeatMapper, Seat> implements IS
     @Resource
     private StringRedisTemplate stringRedisTemplate;
 
-    @Resource
-    private DefaultRedisScript<Long> unlockScript;
-
     /**
      * 字符串锁专用释放脚本：lockSeat 用 setIfAbsent 写入的是 string 类型，
      * 必须配对 unlock_simple.lua（GET+DEL）。此前误用哈希版 unlock.lua
@@ -135,16 +132,28 @@ public class SeatServiceImpl extends ServiceImpl<SeatMapper, Seat> implements IS
                 releaseLockIfOwned(lockKey, lockToken);
                 return Result.fail(AppMessages.SEAT_SOLD);
             }
-            if (seat.getStatus() == 1 && !Objects.equals(seat.getOrderId(), user.getId())) {
-                // 座位已被他人锁定，释放本次持有的锁并返回
+            if (seat.getStatus() == 1) {
+                // 座位处于锁定态：可能已绑定某个预订单，或仅被 Redis 选座锁占用；
+                // 同一用户的重复锁座已在上方 Redis 锁幂等分支返回，此处均视为已被占用
                 releaseLockIfOwned(lockKey, lockToken);
                 return Result.fail(AppMessages.SEAT_LOCKED);
             }
 
-            // 座位可锁定（status=0 或 status=1 且为自己持有）
+            // CAS 将空闲座位(0)置为锁定态(1)；并发下只有一个请求能成功
+            boolean lockedInDb = update()
+                    .set("status", 1)
+                    .set("order_id", null)
+                    .set("pre_order_id", null)
+                    .eq("id", seatId)
+                    .eq("status", 0)
+                    .update();
+            if (!lockedInDb) {
+                releaseLockIfOwned(lockKey, lockToken);
+                return Result.fail(AppMessages.SEAT_LOCKED);
+            }
             seat.setStatus(1);
             seat.setOrderId(null);
-            updateById(seat);
+            seat.setPreOrderId(null);
             log.info("[锁座成功] ticketId:{}, seatId:{}, userId:{}, 区域:{}, {}排{}座",
                     ticketId, seatId, user.getId(), seat.getArea(), seat.getRowNum(), seat.getColNum());
             return Result.ok(seat);
@@ -170,17 +179,34 @@ public class SeatServiceImpl extends ServiceImpl<SeatMapper, Seat> implements IS
         if (seat == null) {
             return Result.fail(AppMessages.SEAT_NOT_FOUND);
         }
+        if (seat.getTicketId() == null || !seat.getTicketId().equals(ticketId)) {
+            log.warn("[释放座位] 座位与票种不匹配 - ticketId:{}, seatId:{}", ticketId, seatId);
+            return Result.fail(AppMessages.SEAT_NOT_FOUND);
+        }
+        if (seat.getPreOrderId() != null) {
+            // 座位已绑定预订单，只能由取消/超时/退款链路释放，选座页释放不得破坏已下单预占
+            log.warn("[释放座位] 座位已关联预订单，拒绝释放 - seatId:{}, preOrderId:{}", seatId, seat.getPreOrderId());
+            return Result.fail("座位已关联订单，无法释放");
+        }
 
         String lockKey = SeatLockUtils.buildKey(ticketId, seatId);
         if (!releaseSeatLockByUser(lockKey, user.getId())) {
             return Result.fail(AppMessages.SEAT_NOT_LOCKED);
         }
 
-        // 完全重置座位状态（含preOrderId清理）
-        seat.setStatus(0);
-        seat.setOrderId(null);
-        seat.setPreOrderId(null);  // 清理预订单ID，防止残留数据影响后续选座
-        updateById(seat);
+        // CAS 释放：仅当座位仍为锁定态且未被预订单绑定成功
+        boolean updated = update()
+                .set("status", 0)
+                .set("order_id", null)
+                .set("pre_order_id", null)
+                .eq("id", seatId)
+                .eq("status", 1)
+                .isNull("pre_order_id")
+                .update();
+        if (!updated) {
+            log.warn("[释放座位] 座位状态已变化，CAS 释放未命中 - seatId:{}, userId:{}", seatId, user.getId());
+            return Result.fail(AppMessages.SEAT_NOT_LOCKED);
+        }
 
         log.info("[释放座位] ticketId:{}, seatId:{}, userId:{}, 已清理preOrderId", ticketId, seatId, user.getId());
         return Result.ok();
@@ -198,23 +224,24 @@ public class SeatServiceImpl extends ServiceImpl<SeatMapper, Seat> implements IS
         long existingCount = count(wrapper);
 
         if (existingCount > 0) {
-            // F-Z修复：检查是否存在已售座位（status=2），防止误删导致订单引用悬空
-            QueryWrapper<Seat> soldSeatCheck = new QueryWrapper<>();
-            soldSeatCheck.eq("ticket_id", ticketId)
-                    .in("status", 2);  // 2=已售
+            // 任意非空闲座位（已锁定选座中 / 已绑定预订单 / 已售）都引用着进行中的选座或订单，
+            // 重建会删除这些座位行导致锁座与订单数据悬空，因此全部拦截
+            QueryWrapper<Seat> occupiedSeatCheck = new QueryWrapper<>();
+            occupiedSeatCheck.eq("ticket_id", ticketId)
+                    .ne("status", 0);  // 非 0 即非空闲
 
-            long soldSeatCount = count(soldSeatCheck);
+            long occupiedSeatCount = count(occupiedSeatCheck);
 
-            if (soldSeatCount > 0) {
-                log.error("[批量创建座位-安全拦截] 票种存在{}个已售座位，禁止重建！ticketId:{}, 已售座位将被保留以保护订单数据完整性",
-                        soldSeatCount, ticketId);
+            if (occupiedSeatCount > 0) {
+                log.warn("[批量创建座位-安全拦截] 票种存在{}个非空闲座位，禁止重建 - ticketId:{}",
+                        occupiedSeatCount, ticketId);
                 return Result.fail(
-                        String.format("该票种已有 %d 个已售出座位，为保护订单数据完整性，禁止重新生成座位。如需调整座位布局，请联系技术支持。",
-                                soldSeatCount)
+                        String.format("该票种已有 %d 个非空闲座位（已锁定或已售出），为保护选座与订单数据，禁止重新生成座位。请等待锁座释放或订单结束后再操作。",
+                                occupiedSeatCount)
                 );
             }
 
-            log.info("[批量创建座位] 安全检查通过（无已售座位），删除旧座位数据，ticketId:{}, 删除数量:{}",
+            log.info("[批量创建座位] 安全检查通过（全部座位空闲），删除旧座位数据，ticketId:{}, 删除数量:{}",
                     ticketId, existingCount);
             remove(wrapper);
         }

@@ -13,6 +13,7 @@ public class LoginFormDTO {
 
     private String code;
 
-    @Length(min = 6, max = 20, message = AuthMessages.PASSWORD_LENGTH_INVALID)
+    /** 登录仅限制上限：老账号可能仍是 6 位等弱密码，允许正常密码登录；新密码统一要求 8 位以上 */
+    @Length(max = 128, message = AuthMessages.PASSWORD_MAX_LENGTH)
     private String password;
 }

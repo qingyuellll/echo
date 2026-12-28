@@ -116,10 +116,13 @@ public class ShowReviewServiceImpl extends ServiceImpl<ShowReviewMapper, ShowRev
         }
 
         UserDTO user = UserHolder.getUser();
+        if (user == null || user.getId() == null) {
+            return Result.fail(AppMessages.PERMISSION_USER_LOGIN_REQUIRED);
+        }
         review.setUserId(user.getId());
 
-        Long existingReviewId = query().eq("user_id", user.getId()).eq("show_id", review.getShowId()).one() != null ?
-                query().eq("user_id", user.getId()).eq("show_id", review.getShowId()).one().getId() : null;
+        ShowReview existingReview = query().eq("user_id", user.getId()).eq("show_id", review.getShowId()).last("LIMIT 1").one();
+        Long existingReviewId = existingReview != null ? existingReview.getId() : null;
         if (existingReviewId != null) {
             log.warn("[发布评测] 用户已评测过该演出 - userId:{}, showId:{}, 已有评测ID:{}", user.getId(), review.getShowId(), existingReviewId);
             return Result.fail("您已评测过该演出，每个演出只能评测一次");
@@ -144,21 +147,14 @@ public class ShowReviewServiceImpl extends ServiceImpl<ShowReviewMapper, ShowRev
             return Result.fail(AppMessages.REVIEW_SAVE_ERROR);
         }
 
-        // 更新演出统计数据（评测数量 +1，重新计算平均分）
-        try {
-            transactionTemplate.execute(status -> {
-                updateShowStatistics(review.getShowId());
-                return null;
-            });
-        } catch (Exception e) {
-            log.error("[发布评测] 更新演出统计失败 - showId:{}, error:{}",
-                    review.getShowId(), e.getMessage(), e);
-            // 统计更新失败不影响主流程
-        }
+        // 更新演出统计数据（与当前 @Transactional 同事务直接执行：
+        // 原先内层 transactionTemplate 加入外层事务后吞异常，会把外层事务标记 rollback-only，
+        // 最终提交时抛 UnexpectedRollbackException，而后面的积分/Feed/MQ 却已发出，造成严重不一致）
+        updateShowStatistics(review.getShowId());
 
         // 只有完整的评测才给积分和推送Feed流
         if (hasTitle) {
-            pointsService.addPoints(user.getId(), 3, 1, POINTS_REVIEW, null);
+            pointsService.addPoints(user.getId(), com.echo.utils.BusinessConstants.POINTS_REVIEW_REWARD, 1, POINTS_REVIEW, review.getId());
 
             // 从 Redis Set 获取粉丝列表（避免DB查询，热点作者可能有大量粉丝）
             String fansKey = FOLLOW_FANS_KEY + user.getId();
@@ -217,7 +213,14 @@ public class ShowReviewServiceImpl extends ServiceImpl<ShowReviewMapper, ShowRev
      */
     @Override
     public Result<?> likeReview(Long id) {
-        Long userId = UserHolder.getUser().getId();
+        com.echo.dto.UserDTO currentUser = UserHolder.getUser();
+        if (currentUser == null || currentUser.getId() == null) {
+            return Result.fail(AppMessages.PERMISSION_USER_LOGIN_REQUIRED);
+        }
+        if (id == null || getById(id) == null) {
+            return Result.fail(AppMessages.REVIEW_NOT_EXIST);
+        }
+        Long userId = currentUser.getId();
         String key = REVIEW_LIKED_KEY + id;
 
         Long result = stringRedisTemplate.execute(
@@ -225,16 +228,78 @@ public class ShowReviewServiceImpl extends ServiceImpl<ShowReviewMapper, ShowRev
                 Collections.singletonList(key),
                 userId.toString(), String.valueOf(System.currentTimeMillis()));
 
-        int delta = result.intValue();
+        int delta = result != null ? result.intValue() : 0;
         if (delta == 1) {
             update().setSql("liked = liked + 1").eq("id", id).update();
-            pointsService.addPoints(userId, com.echo.utils.BusinessConstants.POINTS_LIKE_REWARD_VALUE, 1, com.echo.utils.BusinessConstants.POINTS_LIKE_REWARD, null);
+            rewardLikeOnceIfNeeded(userId, id);
             log.info("[点赞] 用户:{} 点赞了评论:{}", userId, id);
         } else if (delta == -1) {
-            update().setSql("liked = liked - 1").eq("id", id).update();
+            // 加条件保护防止并发取消或历史偏差把 liked 扣成负数
+            update().setSql("liked = liked - 1").ge("liked", 1).eq("id", id).update();
+            reclaimLikeRewardIfGranted(userId, id);
             log.info("[取消点赞] 用户:{} 取消了评论:{} 的点赞", userId, id);
         }
         return Result.ok();
+    }
+
+    @javax.annotation.Resource
+    private com.echo.mapper.PointsRecordMapper pointsRecordMapper;
+
+    /**
+     * 同一用户对同一评测只奖励一次积分：
+     * 先用 Redis setIfAbsent 做跨线程原子占位，再查积分流水防 Redis 重建后重发，
+     * 发分失败时释放占位允许后续重试。传入 relatedId=reviewId 便于对账。
+     */
+    private void rewardLikeOnceIfNeeded(Long userId, Long reviewId) {
+        String onceKey = "review:like:reward:once:" + userId + ":" + reviewId;
+        try {
+            Boolean first = stringRedisTemplate.opsForValue().setIfAbsent(onceKey, "1", 365, java.util.concurrent.TimeUnit.DAYS);
+            if (!Boolean.TRUE.equals(first)) {
+                return;
+            }
+            Long existing = pointsRecordMapper == null ? 0L : pointsRecordMapper.selectCount(
+                    new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<com.echo.entity.PointsRecord>()
+                            .eq("user_id", userId)
+                            .eq("related_id", reviewId)
+                            .eq("type", 1)
+                            .eq("description", com.echo.utils.BusinessConstants.POINTS_LIKE_REWARD));
+            if (existing != null && existing > 0) {
+                return;
+            }
+            pointsService.addPoints(userId, com.echo.utils.BusinessConstants.POINTS_LIKE_REWARD_VALUE, 1,
+                    com.echo.utils.BusinessConstants.POINTS_LIKE_REWARD, reviewId);
+        } catch (Exception e) {
+            log.error("[点赞积分] 发奖失败并释放占位 - userId:{}, reviewId:{}, error:{}", userId, reviewId, e.getMessage());
+            try { stringRedisTemplate.delete(onceKey); } catch (Exception ignore) { }
+        }
+    }
+
+    /**
+     * 取消点赞时扣回此前已发放的点赞奖励积分（仅当确实发过奖励时执行一次）。
+     * 扣回后保留 onceKey 与奖励流水，用户再次点赞不会重复发奖，杜绝反复点赞刷分。
+     */
+    private void reclaimLikeRewardIfGranted(Long userId, Long reviewId) {
+        String reclaimKey = "review:like:reward:reclaimed:" + userId + ":" + reviewId;
+        try {
+            Long granted = pointsRecordMapper == null ? 0L : pointsRecordMapper.selectCount(
+                    new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<com.echo.entity.PointsRecord>()
+                            .eq("user_id", userId)
+                            .eq("related_id", reviewId)
+                            .eq("type", 1)
+                            .eq("description", com.echo.utils.BusinessConstants.POINTS_LIKE_REWARD));
+            if (granted == null || granted <= 0) {
+                return;
+            }
+            Boolean first = stringRedisTemplate.opsForValue().setIfAbsent(
+                    reclaimKey, "1", 365, java.util.concurrent.TimeUnit.DAYS);
+            if (!Boolean.TRUE.equals(first)) {
+                return;
+            }
+            pointsService.deductPoints(userId, com.echo.utils.BusinessConstants.POINTS_LIKE_REWARD_VALUE, 2,
+                    "取消点赞扣回奖励", reviewId);
+        } catch (Exception e) {
+            log.error("[点赞积分] 取消点赞扣回失败 - userId:{}, reviewId:{}, error:{}", userId, reviewId, e.getMessage());
+        }
     }
 
     @Override

@@ -171,25 +171,26 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
             return Result.fail(AppMessages.AUTH_CODE_INCORRECT);
         }
 
-        String cachedCode = authComponent.getCode(LOGIN_CODE_KEY + phone);
-        if (cachedCode == null) {
+        // 原子核销：验证码比对与删除在 Redis Lua 内一次完成，避免并发请求重复使用同一验证码
+        long consumeResult = authComponent.consumeCode(LOGIN_CODE_KEY + phone, code);
+        if (consumeResult == -1L) {
             log.warn("[登录失败] 验证码已过期或未发送，phone:{}", maskedPhone);
             return Result.fail(AppMessages.AUTH_CODE_INCORRECT);
         }
 
-        if (!cachedCode.equals(code)) {
+        if (consumeResult == 0L) {
             long fails = authComponent.recordLoginFail(failKey);
             if (fails >= LOGIN_FAIL_MAX_ATTEMPTS) {
                 // 锁定后作废当前验证码：攻击者必须重新获取（发送验证码有 60s 限流），无法连续枚举
                 authComponent.deleteCode(LOGIN_CODE_KEY + phone);
                 log.warn("[登录失败] 验证码连续错误{}次，已锁定并作废验证码，phone:{}", fails, maskedPhone);
             } else {
-                log.warn("[登录失败] 验证码不匹配（第{}次失败），phone:{}, 输入:{}, 正确:{}", fails, maskedPhone, "******", "******");
+                log.warn("[登录失败] 验证码不匹配（第{}次失败），phone:{}", fails, maskedPhone);
             }
             return Result.fail(AppMessages.AUTH_CODE_INCORRECT);
         }
         authComponent.clearLoginFail(failKey);
-        log.debug("[验证码正确] 用户:{} 验证码校验通过", maskedPhone);
+        log.debug("[验证码正确] 验证码已核销，phone:{}", maskedPhone);
 
         User user = query().eq("phone", phone).one();
 
@@ -217,8 +218,6 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
             log.warn("[登录失败] 账号已被禁用，userId:{}, phone:{}", user.getId(), maskedPhone);
             return Result.fail(AppMessages.USER_ACCOUNT_DISABLED);
         }
-
-        authComponent.deleteCode(LOGIN_CODE_KEY + phone);
 
         String token = saveUserToRedis(user);
         log.info("[登录成功] 用户登录完成（验证码），phone:{}, userId:{}, token:{}", maskedPhone, user.getId(), maskToken(token));
@@ -283,6 +282,13 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         loginResult.put("token", token);
         loginResult.put("userId", user.getId());
         loginResult.put("nickName", user.getNickName());
+        // 老账号弱密码提示位：仅用于前端引导改密，不阻断登录；新密码统一要求 8 位以上
+        boolean passwordWeak = password.length() < PasswordEncoder.MIN_PASSWORD_LENGTH;
+        loginResult.put("passwordWeak", passwordWeak);
+        if (passwordWeak) {
+            log.info("[密码登录] 老账号仍使用不足{}位的旧密码，已允许登录并提示改密 - userId:{}",
+                    PasswordEncoder.MIN_PASSWORD_LENGTH, user.getId());
+        }
 
         String csrfToken = csrfTokenUtil.generateToken(
                 CsrfTokenUtil.SubjectRole.USER, user.getId());
@@ -494,7 +500,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
 
             // 签到奖励：+5积分（失败时回滚 bit 位，否则用户既无积分也无法重试签到）
             try {
-                pointsService.addPoints(userId, 5, 1, POINTS_SIGN_IN, null);
+                pointsService.addPoints(userId, com.echo.utils.BusinessConstants.POINTS_SIGN_IN_REWARD, 1, POINTS_SIGN_IN, null);
             } catch (Exception e) {
                 stringRedisTemplate.opsForValue().setBit(key, dayOfMonth - 1, false);
                 log.error("[签到失败] 积分发放异常，已回滚签到标记，userId:{}, error:{}", userId, e.getMessage(), e);
@@ -683,51 +689,30 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
             String maskedPhone = maskPhoneNumber(phone);
             log.info("[修改密码] 开始处理，userId:{}, phone:{}", user.getId(), maskedPhone);
 
-            // 1. 校验验证码
             String code = dto.getCode();
             if (code == null || code.isEmpty()) {
                 log.warn("[修改密码失败] 验证码为空，userId:{}", user.getId());
                 return Result.fail(AppMessages.AUTH_CODE_INCORRECT);
             }
 
-            String cachedCode = authComponent.getCode(PASSWORD_CODE_KEY + phone);
-            if (cachedCode == null) {
-                log.warn("[修改密码失败] 验证码已过期或未发送，phone:{}", maskedPhone);
-                return Result.fail(AppMessages.AUTH_CODE_INCORRECT);
-            }
-
-            if (!cachedCode.equals(code)) {
-                long fails = authComponent.recordLoginFail(PASSWORD_CODE_FAIL_KEY + phone);
-                if (fails >= LOGIN_FAIL_MAX_ATTEMPTS) {
-                    // 锁定后作废验证码，防止继续枚举
-                    authComponent.deleteCode(PASSWORD_CODE_KEY + phone);
-                    log.warn("[修改密码失败] 验证码连续错误{}次，已锁定并作废验证码，phone:{}", fails, maskedPhone);
-                } else {
-                    log.warn("[修改密码失败] 验证码不匹配（第{}次失败），phone:{}, 输入:{}, 正确:{}", fails, maskedPhone, "******", "******");
-                }
-                return Result.fail(AppMessages.AUTH_CODE_INCORRECT);
-            }
-            authComponent.clearLoginFail(PASSWORD_CODE_FAIL_KEY + phone);
-            log.debug("[修改密码] 验证码校验通过，userId:{}", user.getId());
-
-            // 2. 校验新密码格式
+            // 1. 校验新密码格式
             String newPassword = dto.getNewPassword();
             if (newPassword == null || newPassword.isEmpty()) {
                 log.warn("[修改密码失败] 新密码为空，userId:{}", user.getId());
                 return Result.fail(AppMessages.PASSWORD_EMPTY);
             }
 
-            if (newPassword.length() < 6) {
+            if (newPassword.length() < com.echo.utils.PasswordEncoder.MIN_PASSWORD_LENGTH) {
                 log.warn("[修改密码失败] 新密码过短（{}字符），userId:{}", newPassword.length(), user.getId());
                 return Result.fail(AppMessages.PASSWORD_MIN_LENGTH);
             }
 
-            if (newPassword.length() > 20) {
+            if (newPassword.length() > com.echo.utils.PasswordEncoder.MAX_PASSWORD_LENGTH) {
                 log.warn("[修改密码失败] 新密码过长（{}字符），userId:{}", newPassword.length(), user.getId());
                 return Result.fail(AppMessages.PASSWORD_MAX_LENGTH);
             }
 
-            // 3. 如果用户已有密码，校验旧密码
+            // 2. 如果用户已有密码，校验旧密码
             if (user.getPassword() != null && !user.getPassword().isEmpty()) {
                 String oldPassword = dto.getOldPassword();
                 if (oldPassword == null || oldPassword.isEmpty()) {
@@ -749,6 +734,26 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
                 log.info("[修改密码] 用户尚未设置密码，直接设置新密码，userId:{}", user.getId());
             }
 
+            // 3. 原子核销验证码：比对与删除一次完成，并发改密请求只有一个能通过；
+            //    放在新旧密码校验之后，密码填错不会白白消耗验证码
+            long consumeResult = authComponent.consumeCode(PASSWORD_CODE_KEY + phone, code);
+            if (consumeResult == -1L) {
+                log.warn("[修改密码失败] 验证码已过期或未发送，phone:{}", maskedPhone);
+                return Result.fail(AppMessages.AUTH_CODE_INCORRECT);
+            }
+            if (consumeResult == 0L) {
+                long fails = authComponent.recordLoginFail(PASSWORD_CODE_FAIL_KEY + phone);
+                if (fails >= LOGIN_FAIL_MAX_ATTEMPTS) {
+                    authComponent.deleteCode(PASSWORD_CODE_KEY + phone);
+                    log.warn("[修改密码失败] 验证码连续错误{}次，已锁定并作废验证码，phone:{}", fails, maskedPhone);
+                } else {
+                    log.warn("[修改密码失败] 验证码不匹配（第{}次失败），phone:{}", fails, maskedPhone);
+                }
+                return Result.fail(AppMessages.AUTH_CODE_INCORRECT);
+            }
+            authComponent.clearLoginFail(PASSWORD_CODE_FAIL_KEY + phone);
+            log.debug("[修改密码] 验证码已核销，userId:{}", user.getId());
+
             // 4. 加密并保存新密码
             // 只更新 password 字段：避免把读取时的 nickName/icon/points 等旧值一并写回，
             // 造成并发修改（如同时换头像）被覆盖的丢失更新
@@ -764,14 +769,14 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
                 return Result.fail(AppMessages.PASSWORD_CHANGE_FAIL_RETRY);
             }
 
-            // 5. 删除已使用的验证码
-            authComponent.deleteCode(PASSWORD_CODE_KEY + phone);
-
             // 【P3修复】修改密码后使当前会话失效，强制重新登录（与管理员端行为一致，防止旧Token继续使用）
             String currentToken = UserHolder.getToken();
             if (currentToken != null) {
                 authComponent.deleteToken(LOGIN_USER_KEY + currentToken);
                 log.info("[修改密码成功] 已清除当前登录Token，需重新登录，userId:{}", user.getId());
+            }
+            if (csrfTokenUtil != null) {
+                csrfTokenUtil.clearToken(CsrfTokenUtil.SubjectRole.USER, user.getId());
             }
             UserHolder.removeUser();
 

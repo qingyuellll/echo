@@ -150,11 +150,11 @@ public class RefreshTokenInterceptor implements HandlerInterceptor {
 
             if (isUser) {
                 UserHolder.saveUser((UserDTO) dto);
-                log.info("[Token刷新] 用户Token续期成功 - userId:{}, token:{}", 
+                log.debug("[Token刷新] 用户Token续期成功 - userId:{}, token:{}",
                         ((UserDTO) dto).getId(), maskToken(token));
             } else {
                 UserHolder.saveAdmin((AdminDTO) dto);
-                log.info("[Token刷新] 管理员Token续期成功 - adminId:{}, token:{}", 
+                log.debug("[Token刷新] 管理员Token续期成功 - adminId:{}, token:{}",
                         ((AdminDTO) dto).getId(), maskToken(token));
             }
 

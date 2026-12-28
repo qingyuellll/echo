@@ -6,12 +6,10 @@ import cn.hutool.json.JSONUtil;
 import com.echo.component.OrderTimeoutCompensator;
 import com.echo.component.ShowCacheInvalidator;
 import com.echo.entity.PreOrder;
-import com.echo.entity.Ticket;
 import com.echo.enums.PreOrderStatus;
 import com.echo.monitor.OrderMetricsService;
 import com.echo.service.IPreOrderService;
 import com.echo.service.ISeatService;
-import com.echo.service.ITicketService;
 import com.echo.utils.MqConstants;
 import com.echo.utils.RedisConstants;
 import lombok.extern.slf4j.Slf4j;
@@ -55,10 +53,6 @@ import java.util.List;
 public class OrderTimeoutConsumer implements RocketMQListener<MessageExt>,
         RocketMQPushConsumerLifecycleListener {
 
-    /** 秒杀票类型标识 */
-    private static final int TICKET_TYPE_SECKILL = 1;
-    /** 秒杀库存回滚幂等Key前缀 */
-    private static final String SECKILL_ROLLBACK_IDEM_KEY = "seckill:rollback:done:";
 
     @Override
     public void prepareStart(DefaultMQPushConsumer consumer) {
@@ -74,10 +68,6 @@ public class OrderTimeoutConsumer implements RocketMQListener<MessageExt>,
     @Resource
     private ISeatService seatService;
 
-    /** 票种服务(查询票种信息判断是否秒杀票) */
-    @Resource
-    private ITicketService ticketService;
-
     /** 超时取消事务组件(MySQL侧单事务补偿) */
     @Resource
     private OrderTimeoutCompensator orderTimeoutCompensator;
@@ -89,10 +79,6 @@ public class OrderTimeoutConsumer implements RocketMQListener<MessageExt>,
     /** Redis字符串操作模板(秒杀库存回滚/缓存清理) */
     @Resource
     private StringRedisTemplate stringRedisTemplate;
-
-    /** 秒杀库存幂等回滚Lua脚本 */
-    @Resource
-    private DefaultRedisScript<Long> seckillRollbackIdempotentScript;
 
     /** 订单指标监控服务(可选，用于记录超时处理指标) */
     @Resource
@@ -134,27 +120,18 @@ public class OrderTimeoutConsumer implements RocketMQListener<MessageExt>,
             }
 
             Long ticketId = preOrder.getTicketId();
-            Long userId = preOrder.getUserId();
-            Integer quantity = resolveQuantity(preOrder);
 
-            // 第一阶段：抢占取消处理中状态(0→5)并归还MySQL侧资源(普通库存+座位)，单事务提交
-            OrderTimeoutCompensator.BeginResult beginResult =
-                    orderTimeoutCompensator.beginCancel(preOrder);
-            if (!beginResult.proceed()) {
+            // 超时取消统一编排：0→5 抢占 + MySQL 资源归还 + 秒杀 Redis 幂等回滚 + 删除预订单行
+            java.util.List<Long> releasedSeatIds = orderTimeoutCompensator.cancelExpiredPreOrder(preOrder);
+            if (releasedSeatIds == null) {
                 recordSuccessMetrics(startTime, preOrderId, "幂等拦截");
                 return;
             }
 
-            // 第二阶段：秒杀票 Redis 库存幂等回滚，重复重试由幂等Key吸收
-            rollbackSeckillStockIdempotent(ticketId, userId, preOrderId, quantity);
-
-            // 第二阶段收尾：删除取消处理中的预订单行，行已删除按幂等完成
-            orderTimeoutCompensator.completeCancel(preOrderId);
-
-            cleanupAfterCommit(preOrder, beginResult.releasedSeatIds());
+            cleanupAfterCommit(preOrder, releasedSeatIds);
 
             log.info("[超时订单] 处理完成 - preOrderId:{}, ticketId:{}, 释放座位数:{}",
-                    preOrderId, ticketId, beginResult.releasedSeatIds().size());
+                    preOrderId, ticketId, releasedSeatIds.size());
             recordSuccessMetrics(startTime, preOrderId, "成功");
 
         } catch (Exception e) {
@@ -222,70 +199,15 @@ public class OrderTimeoutConsumer implements RocketMQListener<MessageExt>,
             return null;
         }
 
+        if (status == PreOrderStatus.PENDING_PAYMENT.getCode()
+                && preOrder.getExpireTime() != null
+                && preOrder.getExpireTime().isAfter(java.time.LocalDateTime.now())) {
+            log.info("[超时订单] 延迟消息早于预订单过期时间到达，暂不取消 - preOrderId:{}, expireTime:{}",
+                    preOrderId, preOrder.getExpireTime());
+            return null;
+        }
+
         return preOrder;
-    }
-
-    /**
-     * 解析购买数量(默认为1)
-     */
-    private Integer resolveQuantity(PreOrder preOrder) {
-        return preOrder.getQuantity() != null ? preOrder.getQuantity() : 1;
-    }
-
-    /**
-     * 秒杀票 Redis 库存幂等回滚。
-     * Lua 脚本内检查幂等Key：首次执行 INCRBY/SREM/DEL 并写入幂等Key，重复调用返回幂等命中，
-     * 重试或并发投递不会造成库存重复增加。
-     */
-    private void rollbackSeckillStockIdempotent(Long ticketId, Long userId, String preOrderId, Integer quantity) {
-        if (ticketId == null) {
-            log.warn("[超时订单] 无票种信息，跳过秒杀库存回滚 - preOrderId:{}", preOrderId);
-            return;
-        }
-
-        Ticket ticket = ticketService.getById(ticketId);
-        if (ticket == null) {
-            log.warn("[超时订单] 票种不存在，跳过秒杀库存回滚 - ticketId:{}", ticketId);
-            return;
-        }
-
-        boolean isSeckill = ticket.getType() != null && ticket.getType() == TICKET_TYPE_SECKILL;
-        if (!isSeckill) {
-            return;
-        }
-
-        String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
-        if (!Boolean.TRUE.equals(stringRedisTemplate.hasKey(stockKey))) {
-            log.warn("[超时订单] 秒杀库存Key不存在，跳过回滚 - ticketId:{}, preOrderId:{}", ticketId, preOrderId);
-            return;
-        }
-
-        List<String> keys = Arrays.asList(
-                stockKey,
-                RedisConstants.SECKILL_ORDER_KEY + ticketId,
-                RedisConstants.PENDING_SECKILL_ORDER + preOrderId,
-                SECKILL_ROLLBACK_IDEM_KEY + preOrderId
-        );
-        Long result = stringRedisTemplate.execute(
-                seckillRollbackIdempotentScript,
-                keys,
-                String.valueOf(userId != null ? userId : 0),
-                String.valueOf(quantity != null ? quantity : 1)
-        );
-
-        if (result == null) {
-            throw new IllegalStateException("秒杀库存回滚脚本返回空结果 - preOrderId:" + preOrderId);
-        }
-        if (result == 0L) {
-            log.info("[超时订单] 秒杀库存回滚成功 - ticketId:{}, userId:{}, quantity:{}, preOrderId:{}",
-                    ticketId, userId, quantity, preOrderId);
-        } else if (result == 1L) {
-            log.info("[超时订单] 秒杀库存已回滚过，幂等命中 - preOrderId:{}", preOrderId);
-        } else if (result == 2L) {
-            log.warn("[超时订单] 秒杀库存Key已不存在，跳过回滚 - ticketId:{}, preOrderId:{}", ticketId, preOrderId);
-        } else {
-            throw new IllegalStateException("秒杀库存回滚返回异常值:" + result + " - preOrderId:" + preOrderId);
-        }
     }
 
     /**

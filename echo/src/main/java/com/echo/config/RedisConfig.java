@@ -87,6 +87,12 @@ public class RedisConfig {
     }
 
     @Bean
+    public DefaultRedisScript<Long> seckillRefundIdempotentScript() {
+        log.info("[Redis初始化] 加载秒杀幂等退款Lua脚本: lua/seckill_refund_idempotent.lua");
+        return scriptFrom("lua/seckill_refund_idempotent.lua");
+    }
+
+    @Bean
     public DefaultRedisScript<Long> rateLimitScript() {
         log.info("[Redis初始化] 加载限流Lua脚本: lua/rate_limit.lua（令牌桶实现）");
         return scriptFrom("lua/rate_limit.lua");

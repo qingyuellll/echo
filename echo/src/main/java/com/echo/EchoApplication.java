@@ -62,7 +62,7 @@ public class EchoApplication implements CommandLineRunner {
     private void clearStaleShowCache() {
         try {
             String pattern = "cache:show:*";
-            Set<String> keys = stringRedisTemplate.keys(pattern);
+            Set<String> keys = com.echo.utils.RedisScanUtils.scan(stringRedisTemplate, pattern);
             if (!keys.isEmpty()) {
                 stringRedisTemplate.delete(keys);
             }

@@ -128,15 +128,6 @@ public class ShowReviewController {
         return showReviewService.deleteReview(id, user.getId());
     }
 
-    @Operation(summary = "查询评测列表（兼容接口）", description = "查询所有评测列表，推荐使用 /show-review/of/show 或 /show-review/latest 获取更精确结果")
-    @GetMapping("/list")
-    public Result<?> queryReviewList(
-            @RequestParam(value = "current", defaultValue = "1") Integer current,
-            @RequestParam(value = "size", defaultValue = "10") Integer size) {
-        log.debug("[Controller] 查询评测列表（兼容接口），current:{}, size:{}", current, size);
-        return showReviewService.queryLatestReviews(null);
-    }
-
     @GetMapping("/{id:\\d+}")
     public Result<?> queryReviewById(@PathVariable("id") Long id) {
         return showReviewService.queryReviewById(id);

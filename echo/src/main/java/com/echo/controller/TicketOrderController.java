@@ -176,8 +176,7 @@ public class TicketOrderController {
             @PathVariable("code") String verificationCode) {
 
         log.info("[Controller] 核销请求，verificationCode:{}",
-                verificationCode != null && !verificationCode.isEmpty() ?
-                        (verificationCode.length() > 8 ? verificationCode.substring(0, 8) + "***" : verificationCode) : "");
+                com.echo.utils.OrderUtils.maskCode(verificationCode));
 
         //权限校验：仅管理员可执行核销操作
         //核销操作仅允许管理员执行（统一使用 UserHolder.getAdmin() 校验）
@@ -187,7 +186,7 @@ public class TicketOrderController {
         }
 
         log.info("[Controller-核销权限通过] 管理员执行核销操作, 核销码:{}",
-                verificationCode.length() > 8 ? verificationCode.substring(0, 8) + "***" : verificationCode);
+                com.echo.utils.OrderUtils.maskCode(verificationCode));
 
         return ticketOrderService.verifyOrder(verificationCode);
     }
@@ -203,6 +202,10 @@ public class TicketOrderController {
             @Parameter(description = "票索引（从0开始）", required = true)
             @PathVariable("ticketIndex") Integer ticketIndex) {
 
+        if (com.echo.utils.UserHolder.getAdmin() == null) {
+            log.warn("[Controller-核销状态] 非管理员用户尝试查询核销状态，orderId:{}", orderId);
+            return com.echo.dto.Result.fail(AppMessages.PERMISSION_ADMIN_REQUIRED);
+        }
         log.info("[Controller] 检查核销状态，orderId:{}, ticketIndex:{}", orderId, ticketIndex);
         return ticketOrderService.checkVerificationStatus(orderId, ticketIndex);
     }

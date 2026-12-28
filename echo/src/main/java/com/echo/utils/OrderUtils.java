@@ -65,8 +65,24 @@ public class OrderUtils {
         }
 
         String result = code.toString();
-        log.debug("[核销码生成] 生成新核销码(长度={}):{}", length, result);
+        log.debug("[核销码生成] 生成新核销码(长度={}):{}", length, maskCode(result));
         return result;
+    }
+
+    /**
+     * 日志/审计脱敏：核销码是入场凭证，日志与操作流水只保留前两位
+     *
+     * @param code 原始核销码
+     * @return 脱敏后的字符串（如 "A1******"）
+     */
+    public static String maskCode(String code) {
+        if (code == null || code.isEmpty()) {
+            return "";
+        }
+        if (code.length() <= 2) {
+            return "***";
+        }
+        return code.substring(0, 2) + "******";
     }
 
     /**
@@ -99,10 +115,10 @@ public class OrderUtils {
         for (int i = 0; i < MAX_RETRY_COUNT; i++) {
             String code = generateVerificationCode();
             if (!existingCodes.contains(code)) {
-                log.debug("[核销码生成] 成功生成唯一核销码:{}, 重试次数:{}", code, i);
+                log.debug("[核销码生成] 成功生成唯一核销码:{}, 重试次数:{}", maskCode(code), i);
                 return code;
             }
-            log.warn("[核销码生成] 检测到重复核销码:{}, 重试第{}次", code, i + 1);
+            log.warn("[核销码生成] 检测到重复核销码:{}, 重试第{}次", maskCode(code), i + 1);
         }
 
         String errorMsg = String.format("无法生成唯一核销码，已达到最大重试次数:%d", MAX_RETRY_COUNT);

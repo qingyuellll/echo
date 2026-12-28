@@ -120,7 +120,7 @@ public final class OrderMessages {
     public static final String ACTUAL_VALUE_NEGATIVE = "冻结原价不能为负数";
     public static final String PRE_ORDER_STATUS_NOT_EMPTY = "预订单状态不能为空";
     public static final String PRE_ORDER_STATUS_MIN = "状态值最小为0";
-    public static final String PRE_ORDER_STATUS_MAX = "状态值最大为4";
+    public static final String PRE_ORDER_STATUS_MAX = "状态值最大为5";
     public static final String CREATE_TIME_NOT_EMPTY = "创建时间不能为空";
     public static final String EXPIRE_TIME_NOT_EMPTY = "过期时间不能为空";
     public static final String EXPIRE_TIME_PAST = "过期时间不能早于当前时间";

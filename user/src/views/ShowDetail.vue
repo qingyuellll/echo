@@ -624,7 +624,7 @@ async function handleDeleteReview(reviewId) {
     }
 
     // 重新加载以更新统计数据（评测列表 + 演出详情评分）
-    await Promise.all([loadReviews(), loadShowDetail()])
+    await Promise.all([loadReviews(), loadShow()])
   } catch (error) {
     console.error('删除评测失败:', error)
     alert('删除失败，请稍后再试')
@@ -794,9 +794,9 @@ onMounted(() => {
           <!-- 票种选择弹窗 -->
           <TicketSelection
             v-if="showTicketSelection"
-            :show-id="Number(showId)"
-            :show-name="show?.name"
-            :show-end-time="show?.endTime"
+            :showId="Number(showId)"
+            :showName="show?.name"
+            :showEndTime="show?.endTime"
             @close="closeTicketSelection"
             @select-ticket="handleTicketSelected"
           />
@@ -835,10 +835,10 @@ onMounted(() => {
             <Star :size="24" class="stat-icon stat-star" />
             <div class="stat-content">
               <StarRating
-                :model-value="statistics.score"
+                :modelValue="statistics.score"
                 :size="18"
                 :interactive="false"
-                :hide-score-text="true"
+                :hideScoreText="true"
               />
               <span class="stat-label">平均评分</span>
               <span class="stat-score-text">{{ statistics.score.toFixed(1) }}分</span>
@@ -882,7 +882,7 @@ onMounted(() => {
             </div>
             <span class="review-username">我的评测</span>
             <StarRating
-              :model-value="userReview.score"
+              :modelValue="userReview.score"
               :size="16"
               :interactive="false"
             />
@@ -991,7 +991,7 @@ onMounted(() => {
 
         <!-- 评测列表 -->
         <div v-if="reviews.length > 0" class="review-list">
-          <GuideReviewInsights :show-id="show?.id || ''" />
+          <GuideReviewInsights :showId="show?.id || ''" />
 <div v-for="review in reviews" :key="review.id" class="review-item">
             <div class="review-item-header">
               <div class="reviewer-info">
@@ -1011,10 +1011,10 @@ onMounted(() => {
                 </div>
               </div>
               <StarRating
-                :model-value="review.score"
+                :modelValue="review.score"
                 :size="14"
                 :interactive="false"
-                :hide-score-text="true"
+                :hideScoreText="true"
               />
             </div>
 

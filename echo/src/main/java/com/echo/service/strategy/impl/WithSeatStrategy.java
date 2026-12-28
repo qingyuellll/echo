@@ -273,9 +273,14 @@ public class WithSeatStrategy implements SeatStrategy {
                 if (i == 0) {
                     subOrder.setPointsUsed(pointsToUse);
                     subOrder.setDiscountAmount(discountAmount);
+                    // 持久化字段：use_points 和 points_discount（单位：分），此前漏设导致订单落库恒为0
+                    subOrder.setUsePoints(pointsToUse);
+                    subOrder.setPointsDiscount(discountAmount > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) discountAmount);
                 } else {
                     subOrder.setPointsUsed(0);
                     subOrder.setDiscountAmount(0L);
+                    subOrder.setUsePoints(0);
+                    subOrder.setPointsDiscount(0);
                 }
 
                 // Step5: 生成核销码（同一循环内生成）
@@ -285,7 +290,7 @@ public class WithSeatStrategy implements SeatStrategy {
                 subOrders.add(subOrder);
 
                 log.info("[有座票支付拆单] 子订单创建成功 - orderId:{}, seatId:{}, 核销码:{}, 序号:{}/{}",
-                        realOrderId, seatId, verificationCode, (i + 1), totalSeats);
+                        realOrderId, seatId, OrderUtils.maskCode(verificationCode), (i + 1), totalSeats);
 
             } catch (Exception e) {
                 log.error("[有座票支付拆单] 第{}个座位处理失败，seatId:{}, error:{}",
@@ -344,8 +349,25 @@ public class WithSeatStrategy implements SeatStrategy {
             throw BusinessException.ofUserFriendly(AppMessages.format(AppMessages.SEAT_OPTIMISTIC_LOCK_FAIL_WITH_ID + " (" + reason + ")", seatId));
         }
 
-        seatService.releaseSeatLockIfOwned(ticketId, seatId, userId);
+        // 延迟到外层支付事务提交后再删 Redis 座位锁：若在提交前删除而后继步骤抛异常回滚，
+        // DB 座位会回到 status=1/pre_order_id 预占态而 Redis 锁已消失，导致孤儿座位被清理任务误释放。
+        releaseSeatLockAfterCommit(ticketId, seatId, userId);
 
         log.debug("[锁座钉死] 成功 - seatId:{}, orderId:{}", seatId, orderId);
+    }
+
+    private void releaseSeatLockAfterCommit(Long ticketId, Long seatId, Long userId) {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()
+                && org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            seatService.releaseSeatLockIfOwned(ticketId, seatId, userId);
+                        }
+                    });
+        } else {
+            seatService.releaseSeatLockIfOwned(ticketId, seatId, userId);
+        }
     }
 }

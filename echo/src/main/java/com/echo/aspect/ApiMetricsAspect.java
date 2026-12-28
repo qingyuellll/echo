@@ -37,7 +37,8 @@ public class ApiMetricsAspect {
 
         HttpServletRequest request = attributes.getRequest();
         String method = request.getMethod();
-        String endpoint = request.getRequestURI();
+        // 使用路由模板（如 /ticket-order/{id}）而不是原始 URI，避免每个资源 ID 生成一条独立时间序列
+        String endpoint = resolveEndpoint(request);
 
         Timer.Sample timer = metricsConfig.startApiTimer();
         int status = 200;
@@ -61,5 +62,13 @@ public class ApiMetricsAspect {
             metricsConfig.stopApiTimer(timer, method, endpoint);
             metricsConfig.recordApiRequest(method, endpoint, status);
         }
+    }
+
+    private String resolveEndpoint(HttpServletRequest request) {
+        Object bestPattern = request.getAttribute(org.springframework.web.servlet.HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+        if (bestPattern != null && !bestPattern.toString().isEmpty()) {
+            return bestPattern.toString();
+        }
+        return request.getRequestURI().replaceAll("/\\d+", "/{id}");
     }
 }

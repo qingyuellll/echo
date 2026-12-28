@@ -2,14 +2,13 @@ package com.echo.task;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.echo.entity.PreOrder;
-import com.echo.entity.Seat;
+import com.echo.component.ShowCacheInvalidator;
 import com.echo.entity.SeckillTicket;
-import com.echo.entity.Ticket;
 import com.echo.entity.TicketOrder;
 import com.echo.monitor.OrderMetricsService;
 import com.echo.service.IPreOrderService;
-import com.echo.service.ISeckillTicketService;
 import com.echo.service.ISeatService;
+import com.echo.service.ISeckillTicketService;
 import com.echo.service.ITicketOrderService;
 import com.echo.utils.DistributedLockUtils;
 import com.echo.utils.RedisConstants;
@@ -20,10 +19,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
 
-import javax.annotation.PostConstruct;
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -70,17 +66,8 @@ public class PreOrderTimeoutScheduler {
     /** 定时任务执行间隔(毫秒)-秒杀对账 */
     private static final long RECONCILE_SCHEDULE_INTERVAL_MS = 120000;
 
-    /** 秒杀票类型标识 */
-    private static final int TICKET_TYPE_SECKILL = 1;
-
     /** 默认购买数量 */
     private static final int DEFAULT_QUANTITY = 1;
-
-    /** 座位空闲状态 */
-    private static final int SEAT_STATUS_FREE = 0;
-
-    /** Redis缓存Key前缀 */
-    private static final String PENDING_PRE_ORDER_CACHE_PREFIX = "pending:pre_order:";
 
     /** Grace Key前缀(防误杀) */
     private static final String GRACE_KEY_PREFIX = "seckill:grace:";
@@ -102,9 +89,13 @@ public class PreOrderTimeoutScheduler {
     @Resource
     private ITicketOrderService ticketOrderService;
 
-    /** 座位服务(释放预占座位) */
+    /** 座位服务(释放超时订单遗留的座位归属锁) */
     @Resource
     private ISeatService seatService;
+
+    /** 演出缓存失效器(清理票种/演出缓存) */
+    @Resource
+    private ShowCacheInvalidator showCacheInvalidator;
 
     /** 秒杀票服务(获取所有秒杀票列表) */
     @Resource
@@ -121,16 +112,13 @@ public class PreOrderTimeoutScheduler {
     @Resource
     private RedissonClient redissonClient;
 
+    /** 超时取消编排组件（与 MQ 延时消费共用同一套 0→5 / 幂等回滚 / 删除逻辑） */
     @Resource
-    private PlatformTransactionManager transactionManager;
+    private com.echo.component.OrderTimeoutCompensator orderTimeoutCompensator;
 
-    /** 事务模板：预订单抢占(0→4)与库存恢复、座位释放、行删除在同一事务内完成 */
-    private TransactionTemplate transactionTemplate;
-
-    @PostConstruct
-    public void initTransactionTemplate() {
-        this.transactionTemplate = new TransactionTemplate(transactionManager);
-    }
+    /** 孤儿回收用秒杀退款 Lua：库存Key不存在时返回 -1，不会凭空创建或虚增库存 */
+    @Resource
+    private DefaultRedisScript<Long> seckillRefundScript;
 
     /** 总扫描数 */
     private long totalScannedCount = 0L;
@@ -201,9 +189,10 @@ public class PreOrderTimeoutScheduler {
     private List<PreOrder> queryExpiredPreOrders() {
         LocalDateTime bufferTime = LocalDateTime.now().minusSeconds(BUFFER_SECONDS);
 
+        // 0=待支付（超时未付）；5=取消处理中（上轮取消在第一阶段后中断，需要续做收尾并删除预订单）
         return preOrderService.list(
                 new QueryWrapper<PreOrder>()
-                        .eq("status", 0)
+                        .in("status", 0, 5)
                         .lt("expire_time", bufferTime)
                         .last("LIMIT " + MAX_ORDERS_PER_RUN)
         );
@@ -268,100 +257,31 @@ public class PreOrderTimeoutScheduler {
     }
 
     /**
-     * 回滚单个过期预订单
-     * <p>
-     * 所有数据库写入（抢占 0→4、库存恢复、座位释放、行删除）在同一个事务内执行：
-     * 任一步失败整体回滚，预订单恢复为待支付状态，下一轮调度重试，库存不会重复归还也不会永久少记
+     * 回滚单个过期预订单：委托给 OrderTimeoutCompensator 执行与 MQ 消费者完全一致的两阶段取消
+     * （0→5 抢占 → 普通票库存回补/预占座位释放 → 秒杀 Redis 幂等回滚 → 删除预订单行）
      *
      * @param preOrder 过期预订单
-     * @return true=回滚成功, false=回滚失败(下一轮重试)
+     * @return true=回滚成功, false=回滚失败(下一轮重试)或已被其他流程处理
      */
     private boolean rollbackExpiredPreOrder(PreOrder preOrder) {
         String tempId = preOrder.getTempId();
         Long ticketId = preOrder.getTicketId();
-        Integer quantity = preOrder.getQuantity() != null ? preOrder.getQuantity() : DEFAULT_QUANTITY;
-
         logInfoRollbackStart(preOrder);
 
         try {
-            Boolean success = transactionTemplate.execute(status -> {
-                // 1. 抢占预订单（0→4）：支付入口看到已取消状态后拒绝，抢占失败说明已被其他执行方处理
-                boolean claimed = preOrderService.update()
-                        .set("status", 4)
-                        .eq("temp_id", tempId)
-                        .eq("status", 0)
-                        .update();
-                if (!claimed) {
-                    log.info("[预订单补偿] 预订单已被其他执行方处理，跳过 - tempId:{}", tempId);
-                    return false;
-                }
-
-                // 2. 恢复库存：普通票恢复MySQL库存；秒杀票跳过（Redis侧由秒杀对账兜底回收）
-                Ticket ticket = ticketOrderService.getTicketById(ticketId);
-                boolean isSeckill = ticket != null && ticket.getType() != null && ticket.getType() == TICKET_TYPE_SECKILL;
-                if (!isSeckill) {
-                    boolean restored = ticketOrderService.restoreStockForExpiredOrder(ticketId, quantity);
-                    if (!restored) {
-                        throw new RuntimeException("普通票库存恢复失败 - tempId:" + tempId + ", ticketId:" + ticketId);
-                    }
-                } else {
-                    log.info("[预订单补偿-秒杀票] 跳过MySQL库存恢复 - ticketId:{}, tempId:{}", ticketId, tempId);
-                }
-
-                // 3. 释放预占座位（按 pre_order_id 查询，不依赖预订单内存中的座位列表）
-                releaseSeatsByPreOrderId(tempId);
-
-                // 4. 删除预订单行
-                boolean deleted = preOrderService.removeById(tempId);
-                if (!deleted) {
-                    throw new RuntimeException("预订单删除失败 - tempId:" + tempId);
-                }
-
-                return true;
-            });
-
-            boolean done = Boolean.TRUE.equals(success);
-            if (done) {
-                clearRedisCache(tempId);
-                logInfoRollbackSuccess(tempId, preOrder.getUserId(), ticketId);
+            java.util.List<Long> releasedSeatIds = orderTimeoutCompensator.cancelExpiredPreOrder(preOrder);
+            if (releasedSeatIds == null) {
+                log.info("[预订单补偿] 预订单已被其他执行方处理，跳过 - tempId:{}", tempId);
+                return false;
             }
-            return done;
-
+            clearRedisCache(tempId);
+            cleanupAfterCancel(preOrder, releasedSeatIds);
+            logInfoRollbackSuccess(tempId, preOrder.getUserId(), ticketId);
+            return true;
         } catch (Exception e) {
             log.error("[预订单补偿] 回滚异常 - tempId:{}, error:{}", tempId, e.getMessage(), e);
             return false;
         }
-    }
-
-    /**
-     * 按预订单ID释放预占座位（status=1 且 pre_order_id 匹配），单条SQL批量完成
-     *
-     * @param tempId 预订单ID
-     */
-    private void releaseSeatsByPreOrderId(String tempId) {
-        List<Seat> occupiedSeats = seatService.list(
-                new QueryWrapper<Seat>()
-                        .eq("pre_order_id", tempId)
-                        .eq("status", 1)
-        );
-
-        if (occupiedSeats.isEmpty()) {
-            return;
-        }
-
-        List<Long> seatIds = occupiedSeats.stream().map(Seat::getId).collect(java.util.stream.Collectors.toList());
-        boolean updated = seatService.update()
-                .set("status", SEAT_STATUS_FREE)
-                .set("pre_order_id", null)
-                .in("id", seatIds)
-                .eq("pre_order_id", tempId)
-                .update();
-
-        if (!updated) {
-            throw new RuntimeException("座位释放失败 - tempId:" + tempId);
-        }
-
-        log.info("[预订单补偿] 释放{}个预占座位 - tempId:{}", seatIds.size(), tempId);
     }
 
     /**
@@ -374,6 +294,33 @@ public class PreOrderTimeoutScheduler {
                 preOrder.getTicketId(),
                 preOrder.getQuantity() != null ? preOrder.getQuantity() : DEFAULT_QUANTITY,
                 preOrder.getExpireTime());
+    }
+
+    /**
+     * 取消成功后的软清理：释放座位归属锁并失效演出/票种缓存，
+     * 与 MQ 消费路径保持一致；清理失败仅记录日志，由锁TTL与缓存TTL兜底
+     */
+    private void cleanupAfterCancel(PreOrder preOrder, java.util.List<Long> releasedSeatIds) {
+        Long userId = preOrder.getUserId();
+        Long ticketId = preOrder.getTicketId();
+        if (releasedSeatIds != null) {
+            for (Long seatId : releasedSeatIds) {
+                try {
+                    seatService.releaseSeatLockIfOwned(ticketId, seatId, userId);
+                } catch (Exception e) {
+                    log.warn("[预订单补偿] 释放座位锁失败 - seatId:{}, tempId:{}, error:{}",
+                            seatId, preOrder.getTempId(), e.getMessage());
+                }
+            }
+        }
+        if (preOrder.getShowId() != null) {
+            try {
+                showCacheInvalidator.invalidateAllNow(preOrder.getShowId());
+            } catch (Exception e) {
+                log.warn("[预订单补偿] 失效演出缓存失败 - showId:{}, error:{}",
+                        preOrder.getShowId(), e.getMessage());
+            }
+        }
     }
 
     /**
@@ -390,24 +337,11 @@ public class PreOrderTimeoutScheduler {
      */
     private void clearRedisCache(String tempId) {
         try {
-            String cacheKey = PENDING_PRE_ORDER_CACHE_PREFIX + tempId;
+            String cacheKey = RedisConstants.PENDING_PRE_ORDER + tempId;
             stringRedisTemplate.delete(cacheKey);
             log.debug("[预订单补偿] Redis缓存已清理 - key:{}", cacheKey);
         } catch (Exception e) {
             log.warn("[预订单补偿] Redis缓存清理失败 - error:{}", e.getMessage());
-        }
-    }
-
-    /**
-     * 删除预订单
-     *
-     * @param tempId 预订单ID
-     * @throws RuntimeException 如果删除失败
-     */
-    private void deletePreOrder(String tempId) {
-        boolean deleted = preOrderService.removeById(tempId);
-        if (!deleted) {
-            throw new RuntimeException("预订单删除失败 - tempId:" + tempId);
         }
     }
 
@@ -583,6 +517,10 @@ public class PreOrderTimeoutScheduler {
      * @return 用户ID，解析失败返回null
      */
     private Long parseUserId(String userIdStr, Long ticketId) {
+        // 预热逻辑用该占位成员确保秒杀订单集合存在，不是真实用户，静默跳过
+        if ("__INITIALIZED__".equals(userIdStr)) {
+            return null;
+        }
         try {
             return Long.valueOf(userIdStr);
         } catch (NumberFormatException e) {
@@ -624,7 +562,9 @@ public class PreOrderTimeoutScheduler {
                 new QueryWrapper<PreOrder>()
                         .eq("user_id", userId)
                         .eq("ticket_id", ticketId)
-                        .eq("status", 0)
+                        // 0=待支付、5=取消处理中：预订单行存在说明有在途流程负责释放资源。
+                        // 4=已取消是旧链路遗留的终态行，不持有在途流程，不再作为跳过孤儿回收的依据
+                        .in("status", 0, 5)
         ) > 0;
     }
 
@@ -657,19 +597,21 @@ public class PreOrderTimeoutScheduler {
             String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
             String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
 
-            String luaScript =
-                    "local stock = redis.call('INCRBY', KEYS[1], ARGV[1]) " +
-                            "redis.call('SREM', KEYS[2], ARGV[2]) " +
-                            "return stock";
-
-            Long newStock = stringRedisTemplate.execute(
-                    new DefaultRedisScript<>(luaScript, Long.class),
+            // 复用带库存Key存在性校验的退款脚本：Key缺失时返回 -1 而不执行 INCRBY，避免凭空建键
+            Long result = stringRedisTemplate.execute(
+                    seckillRefundScript,
                     Arrays.asList(stockKey, orderKey),
-                    "1", userIdStr
+                    userIdStr,
+                    "1"
             );
 
-            stats.totalOrphansRolledBack++;
-            log.info("[秒杀对账] 孤儿已回滚 - ticketId:{}, userId:{}, 新库存:{}", ticketId, userId, newStock);
+            if (result != null && result == 0L) {
+                stats.totalOrphansRolledBack++;
+                log.info("[秒杀对账] 孤儿已回滚 - ticketId:{}, userId:{}", ticketId, userId);
+            } else {
+                log.warn("[秒杀对账] 孤儿回滚跳过（库存Key不存在或数据异常） - ticketId:{}, userId:{}, result:{}",
+                        ticketId, userId, result);
+            }
         } catch (Exception e) {
             log.error("[秒杀对账] 回滚失败 - ticketId:{}, userId:{}, error:{}", ticketId, userId, e.getMessage(), e);
         }

@@ -16,6 +16,9 @@ public interface IAdminService extends IService<Admin> {
 
     Result<?> sendCode(String phone);
 
+    /** 生成服务端图形验证码（登录连续失败后强制校验） */
+    Result<?> createCaptcha();
+
     Result<?> login(AdminLoginDTO loginForm);
 
     Result<?> logout();

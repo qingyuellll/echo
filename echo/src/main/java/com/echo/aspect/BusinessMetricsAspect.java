@@ -55,25 +55,25 @@ public class BusinessMetricsAspect {
 
     @Around("createOrderPointcut()")
     public Object recordCreateOrderMetric(ProceedingJoinPoint joinPoint) throws Throwable {
+        boolean success = false;
         try {
             Object obj = joinPoint.proceed();
-            metricsConfig.recordOrder("normal", "success");
+            success = obj instanceof com.echo.dto.Result<?> && ((com.echo.dto.Result<?>) obj).isSuccess();
             return obj;
-        } catch (Exception e) {
-            metricsConfig.recordOrder("normal", "failed");
-            throw e;
+        } finally {
+            metricsConfig.recordOrder("normal", success ? "success" : "failed");
         }
     }
 
     @Around("seckillOrderPointcut()")
     public Object recordSeckillOrderMetric(ProceedingJoinPoint joinPoint) throws Throwable {
+        boolean success = false;
         try {
             Object obj = joinPoint.proceed();
-            metricsConfig.recordOrder("seckill", "success");
+            success = obj instanceof com.echo.dto.Result<?> && ((com.echo.dto.Result<?>) obj).isSuccess();
             return obj;
-        } catch (Exception e) {
-            metricsConfig.recordOrder("seckill", "failed");
-            throw e;
+        } finally {
+            metricsConfig.recordOrder("seckill", success ? "success" : "failed");
         }
     }
 
@@ -83,7 +83,7 @@ public class BusinessMetricsAspect {
 
         try {
             Object obj = joinPoint.proceed();
-            success = true;
+            success = obj instanceof com.echo.dto.Result<?> && ((com.echo.dto.Result<?>) obj).isSuccess();
             return obj;
         } finally {
             metricsConfig.recordVerification(success);

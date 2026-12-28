@@ -55,8 +55,12 @@ async function handleLogout() {
   try { await api.logout() } catch (e) { /* 即使失败也清除本地 */ }
   sessionStorage.removeItem('token')
   sessionStorage.removeItem('phone')
-  localStorage.removeItem('csrf_token')  // 清除CSRF Token
-  localStorage.removeItem('csrf_token_time')  // 清除CSRF Token时间戳
+  sessionStorage.removeItem('adminInfo')
+  sessionStorage.removeItem('admin_roleLevel')
+  sessionStorage.removeItem('admin_name')
+  sessionStorage.removeItem('csrf_token')  // 清除CSRF Token
+  sessionStorage.removeItem('csrf_token_time')  // 清除CSRF Token时间戳
+  localStorage.removeItem('csrf_token')  // 兼容清理旧版本 localStorage 残留
   console.log('[Header] 已登出，CSRF Token已清除')
   await router.push('/login')
 }

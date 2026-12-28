@@ -7,6 +7,7 @@ import com.echo.service.IAdminService;
 import com.echo.utils.PasswordEncoder;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Profile;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.web.bind.annotation.*;
 
@@ -22,6 +23,7 @@ import java.util.Map;
 @Slf4j
 @RestController
 @RequestMapping("/init")
+@Profile("!prod")
 @ConditionalOnProperty(name = "spring.init.debug", havingValue = "true")
 public class InitController {
 
@@ -129,25 +131,27 @@ public class InitController {
                         (admin.getRoleLevel() != null ? admin.getRoleLevel().getDescription() : "未知") +
                         "，要求: 超级管理员）");
                 log.warn("[InitController] [安全拦截] 尝试重置非超管账号 - adminId:{}, roleLevel:{}, phone:***{}",
-                        admin.getId(), admin.getRoleLevel(), phone.substring(7));
+                        admin.getId(), admin.getRoleLevel(), maskPhoneTail(phone));
                 return result;
             }
 
             // 生成新的BCrypt密码
-            String newPassword = PasswordEncoder.encode("123456");
+            String plainPassword = generateTempPassword();
+            String newPassword = PasswordEncoder.encode(plainPassword);
             admin.setPassword(newPassword);
             boolean updated = adminService.updateById(admin);
 
             if (updated) {
                 result.put("success", true);
-                result.put("message", "密码重置成功，请使用新密码登录");
+                result.put("message", "密码重置成功，密码已重置为临时密码，请使用返回的 temporaryPassword 登录后立即修改");
+                result.put("temporaryPassword", plainPassword);
                 result.put("target_admin_id", admin.getId());
                 result.put("target_role_level", admin.getRoleLevel());
 
                 // 详细安全日志
                 log.warn("[InitController] [敏感操作] 超级管理员密码已重置 - " +
                         "adminId:{}, phone:***{}, 操作时间:{}, 环境确认:开发调试模式",
-                        admin.getId(), phone.substring(7),
+                        admin.getId(), maskPhoneTail(phone),
                         java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME));
             } else {
                 result.put("success", false);
@@ -195,7 +199,7 @@ public class InitController {
             Map<String, Object> adminInfo = new HashMap<>();
             adminInfo.put("id", admin.getId());
             String phone = admin.getPhone();
-            adminInfo.put("phone", phone != null && phone.length() == 11 ? phone.substring(0, 3) + "****" + phone.substring(7) : phone);
+            adminInfo.put("phone", phone != null && phone.length() == 11 ? maskPhoneTail(phone) : phone);
             adminInfo.put("name", admin.getName());
             adminInfo.put("status", admin.getStatus());
             adminInfo.put("role_level", admin.getRoleLevel());
@@ -229,7 +233,7 @@ public class InitController {
 
             String dbPassword = admin.getPassword();
             result.put("success", true);
-            result.put("phone", phone.substring(0, 3) + "****" + phone.substring(7));
+            result.put("phone", maskPhoneTail(phone));
 
             boolean isBcryptFormat = dbPassword != null && (dbPassword.startsWith("$2a$") || dbPassword.startsWith("$2b$"));
             result.put("is_bcrypt_format", isBcryptFormat);
@@ -238,7 +242,7 @@ public class InitController {
             boolean directMatch = PasswordEncoder.matches(testPassword, dbPassword);
             result.put("direct_match_test", directMatch);
 
-            log.info("[InitController] 密码调试完成 - phone:***{}, bcrypt格式:{}, 匹配结果:{}", phone.substring(7), isBcryptFormat, directMatch);
+            log.info("[InitController] 密码调试完成 - phone:***{}, bcrypt格式:{}, 匹配结果:{}", maskPhoneTail(phone), isBcryptFormat, directMatch);
 
         } catch (Exception e) {
             result.put("success", false);
@@ -262,7 +266,15 @@ public class InitController {
 
         try {
             String phone = params.get("phone");
-            String newPassword = params.getOrDefault("password", "123456");
+            String requestedPassword = params.get("password");
+            String plainPassword = (requestedPassword == null || requestedPassword.isBlank())
+                    ? generateTempPassword() : requestedPassword;
+            if (plainPassword.length() < PasswordEncoder.MIN_PASSWORD_LENGTH
+                    || plainPassword.length() > PasswordEncoder.MAX_PASSWORD_LENGTH) {
+                result.put("success", false);
+                result.put("message", "密码长度必须在8-128位之间");
+                return result;
+            }
 
             if (phone == null || phone.isEmpty()) {
                 result.put("success", false);
@@ -288,16 +300,16 @@ public class InitController {
                         (admin.getRoleLevel() != null ? admin.getRoleLevel().getDescription() : "未知") +
                         "，要求: 超级管理员）");
                 log.warn("[InitController] [安全拦截] forceResetPassword尝试重置非超管账号 - adminId:{}, roleLevel:{}, phone:***{}",
-                        admin.getId(), admin.getRoleLevel(), phone.substring(7));
+                        admin.getId(), admin.getRoleLevel(), maskPhoneTail(phone));
                 return result;
             }
 
             // 生成新密码
-            String encodedPassword = PasswordEncoder.encode(newPassword);
+            String encodedPassword = PasswordEncoder.encode(plainPassword);
             log.debug("[InitController] 生成新密码 - adminId:{}", admin.getId());
 
             // 立即验证新密码是否可用
-            boolean verifyBeforeSave = PasswordEncoder.matches(newPassword, encodedPassword);
+            boolean verifyBeforeSave = PasswordEncoder.matches(plainPassword, encodedPassword);
 
             if (!verifyBeforeSave) {
                 result.put("success", false);
@@ -310,14 +322,15 @@ public class InitController {
             boolean updated = adminService.updateById(admin);
 
             if (updated) {
+                result.put("temporaryPassword", plainPassword);
                 // 从数据库重新读取并再次验证
                 Admin reloadedAdmin = adminService.getOne(queryWrapper);
                 String savedPassword = reloadedAdmin.getPassword();
-                boolean verifyAfterLoad = PasswordEncoder.matches(newPassword, savedPassword);
+                boolean verifyAfterLoad = PasswordEncoder.matches(plainPassword, savedPassword);
 
                 result.put("success", true);
-                result.put("message", "密码重置成功，请使用新密码登录");
-                result.put("phone", phone.substring(0, 3) + "****" + phone.substring(7));
+                result.put("message", "密码重置成功，密码已重置为临时密码，请使用返回的 temporaryPassword 登录后立即修改");
+                result.put("phone", maskPhoneTail(phone));
                 result.put("verify_before_save", true);
                 result.put("verify_after_reload", verifyAfterLoad);
 
@@ -367,7 +380,7 @@ public class InitController {
 
             result.put("success", true);
             result.put("message", "账号解锁成功！");
-            result.put("phone", phone.substring(0, 3) + "****" + phone.substring(7));
+            result.put("phone", maskPhoneTail(phone));
             result.put("deleted_keys", Map.of(
                     "login_code_fail:" + phone, deleted1,
                     "login_pwd_fail:" + phone, deleted2,
@@ -376,7 +389,7 @@ public class InitController {
             ));
             result.put("info", "账号已解锁，所有登录失败记录已清除，可立即重新登录");
 
-            log.info("[InitController] 账号解锁成功 - phone:***{}", phone.substring(7));
+            log.info("[InitController] 账号解锁成功 - phone:***{}", maskPhoneTail(phone));
         } catch (Exception e) {
             result.put("success", false);
             result.put("error", e.getMessage());
@@ -384,5 +397,22 @@ public class InitController {
         }
 
         return result;
+    }
+    private static String generateTempPassword() {
+        String alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$";
+        java.security.SecureRandom random = new java.security.SecureRandom();
+        StringBuilder sb = new StringBuilder(14);
+        sb.append('A').append('a').append('3');
+        for (int i = 3; i < 14; i++) {
+            sb.append(alphabet.charAt(random.nextInt(alphabet.length())));
+        }
+        return sb.toString();
+    }
+
+    private static String maskPhoneTail(String phone) {
+        if (phone == null || phone.length() <= 4) {
+            return "****";
+        }
+        return phone.substring(0, phone.length() - 4) + "****";
     }
 }

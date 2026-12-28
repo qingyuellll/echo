@@ -123,36 +123,37 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
                 .isNotNull("scheduled_publish_time")
                 .le("scheduled_publish_time", now);
 
-        long count = ticketService.count(queryWrapper);
-        if (count > 0) {
-            UpdateWrapper<Ticket> updateWrapper = new UpdateWrapper<>();
-            updateWrapper.eq("status", TicketStatus.OFFLINE.getCode())
-                    .isNotNull("scheduled_publish_time")
-                    .le("scheduled_publish_time", now)
-                    .set("status", TicketStatus.ONLINE.getCode())
-                    .set("update_time", now);
+        // 先取出待上架票种再执行更新：更新后状态变为 ONLINE，按原条件再查得到空列表，
+        // 会导致下方缓存失效循环变成空转
+        List<Ticket> pendingTickets = ticketService.list(queryWrapper);
+        if (pendingTickets.isEmpty()) {
+            log.debug("[票种定时上架] 无需上架的票种");
+            return;
+        }
 
-            boolean success = ticketService.update(updateWrapper);
-            if (success) {
-                log.info("[票种定时上架] 成功上架 {} 个票种", count);
+        UpdateWrapper<Ticket> updateWrapper = new UpdateWrapper<>();
+        updateWrapper.eq("status", TicketStatus.OFFLINE.getCode())
+                .isNotNull("scheduled_publish_time")
+                .le("scheduled_publish_time", now)
+                .set("status", TicketStatus.ONLINE.getCode())
+                .set("update_time", now);
 
-                // 【修复】清除所有被上架票种关联的演出缓存
-                try {
-                    List<Ticket> publishedTickets = ticketService.list(queryWrapper);
-                    for (Ticket ticket : publishedTickets) {
-                        if (ticket.getShowId() != null) {
-                            invalidateTicketCache(ticket.getShowId());
-                        }
+        boolean success = ticketService.update(updateWrapper);
+        if (success) {
+            log.info("[票种定时上架] 成功上架 {} 个票种", pendingTickets.size());
+
+            try {
+                for (Ticket ticket : pendingTickets) {
+                    if (ticket.getShowId() != null) {
+                        invalidateTicketCache(ticket.getShowId());
                     }
-                    log.info("[票种定时上架] 已清理 {} 个票种的关联演出缓存", publishedTickets.size());
-                } catch (Exception cacheEx) {
-                    log.warn("[票种定时上架] 缓存清理失败（不影响主流程）: {}", cacheEx.getMessage());
                 }
-            } else {
-                log.warn("[票种定时上架] 更新失败");
+                log.info("[票种定时上架] 已清理 {} 个票种的关联演出缓存", pendingTickets.size());
+            } catch (Exception cacheEx) {
+                log.warn("[票种定时上架] 缓存清理失败（不影响主流程）: {}", cacheEx.getMessage());
             }
         } else {
-            log.debug("[票种定时上架] 无需上架的票种");
+            log.warn("[票种定时上架] 更新失败");
         }
     }
 
@@ -164,37 +165,37 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
         queryWrapper.isNotNull("scheduled_start_time")
                 .le("scheduled_start_time", now);
 
-        long count = seckillTicketService.count(queryWrapper);
-        if (count > 0) {
-            UpdateWrapper<SeckillTicket> updateWrapper = new UpdateWrapper<>();
-            updateWrapper.isNotNull("scheduled_start_time")
-                    .le("scheduled_start_time", now)
-                    .set("begin_time", now)
-                    .set("scheduled_start_time", null)
-                    .set("update_time", now);
+        // 先取出待激活秒杀票，再更新（更新会清空 scheduled_start_time，更新后按原条件查为空）
+        List<SeckillTicket> pendingSeckills = seckillTicketService.list(queryWrapper);
+        if (pendingSeckills.isEmpty()) {
+            log.debug("[秒杀定时激活] 无需激活的秒杀活动");
+            return;
+        }
 
-            boolean success = seckillTicketService.update(updateWrapper);
-            if (success) {
-                log.info("[秒杀定时激活] 成功激活 {} 个秒杀活动", count);
+        UpdateWrapper<SeckillTicket> updateWrapper = new UpdateWrapper<>();
+        updateWrapper.isNotNull("scheduled_start_time")
+                .le("scheduled_start_time", now)
+                .set("begin_time", now)
+                .set("scheduled_start_time", null)
+                .set("update_time", now);
 
-                // 【修复】清除激活的秒杀票关联的演出缓存
-                try {
-                    List<SeckillTicket> activatedSeckills = seckillTicketService.list(queryWrapper);
-                    for (SeckillTicket seckill : activatedSeckills) {
-                        Ticket ticket = ticketService.getById(seckill.getTicketId());
-                        if (ticket != null && ticket.getShowId() != null) {
-                            invalidateTicketCache(ticket.getShowId());
-                        }
+        boolean success = seckillTicketService.update(updateWrapper);
+        if (success) {
+            log.info("[秒杀定时激活] 成功激活 {} 个秒杀活动", pendingSeckills.size());
+
+            try {
+                for (SeckillTicket seckill : pendingSeckills) {
+                    Ticket ticket = ticketService.getById(seckill.getTicketId());
+                    if (ticket != null && ticket.getShowId() != null) {
+                        invalidateTicketCache(ticket.getShowId());
                     }
-                    log.info("[秒杀定时激活] 已清理 {} 个秒杀票的关联演出缓存", activatedSeckills.size());
-                } catch (Exception cacheEx) {
-                    log.warn("[秒杀定时激活] 缓存清理失败（不影响主流程）: {}", cacheEx.getMessage());
                 }
-            } else {
-                log.warn("[秒杀定时激活] 更新失败");
+                log.info("[秒杀定时激活] 已清理 {} 个秒杀票的关联演出缓存", pendingSeckills.size());
+            } catch (Exception cacheEx) {
+                log.warn("[秒杀定时激活] 缓存清理失败（不影响主流程）: {}", cacheEx.getMessage());
             }
         } else {
-            log.debug("[秒杀定时激活] 无需激活的秒杀活动");
+            log.warn("[秒杀定时激活] 更新失败");
         }
     }
 
@@ -205,57 +206,62 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
      * 确保过期的秒杀票不再对用户可见和可购买
      */
     private void deactivateExpiredSeckillActivities(LocalDateTime now) {
-        // 1. 查找所有已过期的秒杀活动
+        // 1. 查找已过期的秒杀活动配置
         QueryWrapper<SeckillTicket> seckillQuery = new QueryWrapper<>();
         seckillQuery.isNotNull("end_time")
                 .le("end_time", now);
 
-        long expiredSeckillCount = seckillTicketService.count(seckillQuery);
-
-        if (expiredSeckillCount > 0) {
-            log.info("[秒杀自动下架] 发现 {} 个已过期的秒杀活动", expiredSeckillCount);
-
-            // 2. 获取所有过期秒杀的 ticketId 列表（用于后续清理缓存）
-            List<SeckillTicket> expiredSeckills = seckillTicketService.list(seckillQuery);
-            List<Long> expiredTicketIds = expiredSeckills.stream()
-                    .map(SeckillTicket::getTicketId)
-                    .collect(java.util.stream.Collectors.toList());
-
-            // 3. 批量下架这些票种（status=1 → status=0）
-            UpdateWrapper<Ticket> ticketUpdateWrapper = new UpdateWrapper<>();
-            ticketUpdateWrapper.in("id", expiredTicketIds)
-                    .eq("status", TicketStatus.ONLINE.getCode())
-                    .set("status", TicketStatus.OFFLINE.getCode())
-                    .set("update_time", now);
-
-            boolean updateSuccess = ticketService.update(ticketUpdateWrapper);
-
-            if (updateSuccess) {
-                log.info("[秒杀自动下架] 成功下架 {} 个过期秒杀票种, ticketIds: {}",
-                        expiredTicketIds.size(), expiredTicketIds);
-            } else {
-                log.warn("[秒杀自动下架] 批量更新返回 false（可能已全部下架或无匹配记录）");
-            }
-
-            // 4. 缓存失效统一挂到事务提交后：票种列表与演出详情一起失效
-            try {
-                java.util.Set<Long> affectedShowIds = new java.util.LinkedHashSet<>();
-                for (Long ticketId : expiredTicketIds) {
-                    Ticket ticket = ticketService.getById(ticketId);
-                    if (ticket != null && ticket.getShowId() != null) {
-                        affectedShowIds.add(ticket.getShowId());
-                    }
-                }
-                for (Long showId : affectedShowIds) {
-                    showCacheInvalidator.invalidateAllAfterCommit(showId);
-                }
-                log.info("[秒杀自动下架] 已注册缓存失效，showIds: {}", affectedShowIds);
-            } catch (Exception cacheEx) {
-                log.warn("[秒杀自动下架] 缓存失效注册失败（不影响主流程）: {}", cacheEx.getMessage());
-            }
-
-        } else {
+        List<Long> expiredTicketIds = seckillTicketService.list(seckillQuery).stream()
+                .map(SeckillTicket::getTicketId)
+                .filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toList());
+        if (expiredTicketIds.isEmpty()) {
             log.debug("[秒杀自动下架] 无需下架的过期秒杀活动");
+            return;
+        }
+
+        // 2. 只筛选仍处于上架状态的票种：历史已下架的过期秒杀票不再进入每分钟的更新与缓存失效
+        List<Ticket> onlineExpiredTickets = ticketService.list(new QueryWrapper<Ticket>()
+                .in("id", expiredTicketIds)
+                .eq("status", TicketStatus.ONLINE.getCode()));
+        if (onlineExpiredTickets.isEmpty()) {
+            log.debug("[秒杀自动下架] 过期秒杀票种均已下架，无需处理，共{}个", expiredTicketIds.size());
+            return;
+        }
+        List<Long> onlineTicketIds = onlineExpiredTickets.stream()
+                .map(Ticket::getId)
+                .collect(java.util.stream.Collectors.toList());
+        log.info("[秒杀自动下架] 发现 {} 个已过期且仍上架的秒杀票种", onlineTicketIds.size());
+
+        // 3. 批量下架这些票种（status=1 → status=0）
+        UpdateWrapper<Ticket> ticketUpdateWrapper = new UpdateWrapper<>();
+        ticketUpdateWrapper.in("id", onlineTicketIds)
+                .eq("status", TicketStatus.ONLINE.getCode())
+                .set("status", TicketStatus.OFFLINE.getCode())
+                .set("update_time", now);
+
+        boolean updateSuccess = ticketService.update(ticketUpdateWrapper);
+        if (updateSuccess) {
+            log.info("[秒杀自动下架] 成功下架 {} 个过期秒杀票种, ticketIds: {}",
+                    onlineTicketIds.size(), onlineTicketIds);
+        } else {
+            log.warn("[秒杀自动下架] 批量更新返回 false（可能已全部下架或无匹配记录）");
+        }
+
+        // 4. 缓存失效统一挂到事务提交后：票种列表与演出详情一起失效
+        try {
+            java.util.Set<Long> affectedShowIds = new java.util.LinkedHashSet<>();
+            for (Ticket ticket : onlineExpiredTickets) {
+                if (ticket.getShowId() != null) {
+                    affectedShowIds.add(ticket.getShowId());
+                }
+            }
+            for (Long showId : affectedShowIds) {
+                showCacheInvalidator.invalidateAllAfterCommit(showId);
+            }
+            log.info("[秒杀自动下架] 已注册缓存失效，showIds: {}", affectedShowIds);
+        } catch (Exception cacheEx) {
+            log.warn("[秒杀自动下架] 缓存失效注册失败（不影响主流程）: {}", cacheEx.getMessage());
         }
     }
 
@@ -275,55 +281,56 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
                 .isNotNull("scheduled_publish_time")
                 .le("scheduled_publish_time", now);
 
-        long count = showService.count(queryWrapper);
-        if (count > 0) {
-            UpdateWrapper<Show> updateWrapper = new UpdateWrapper<>();
-            updateWrapper.eq("status", ShowStatus.OFFLINE.getCode())
-                    .isNotNull("scheduled_publish_time")
-                    .le("scheduled_publish_time", now)
-                    .set("status", ShowStatus.ONLINE.getCode())
-                    .set("update_time", now);
-
-            boolean success = showService.update(updateWrapper);
-            if (success) {
-                log.info("[演出定时发布] 成功发布 {} 个演出", count);
-
-                // 获取已发布的演出列表（用于后续GEO和通知处理）
-                List<Show> publishedShows = showService.list(queryWrapper);
-
-                // 【步骤1】清理缓存（Redis + Caffeine广播）
-                try {
-                    for (Show show : publishedShows) {
-                        if (show.getId() != null) {
-                            invalidateShowCache(show.getId());
-                        }
-                    }
-                    log.info("[演出定时发布] 已清理 {} 个演出的缓存", publishedShows.size());
-                } catch (Exception cacheEx) {
-                    log.warn("[演出定时发布] 缓存清理失败（不影响主流程）: {}", cacheEx.getMessage());
-                }
-
-                // 【步骤2】重建GEO地理位置索引（关键！确保LBS查询可用）
-                try {
-                    rebuildGeoIndexForShows(publishedShows);
-                    log.info("[演出定时发布] 已重建 {} 个演出的GEO索引", publishedShows.size());
-                } catch (Exception geoEx) {
-                    log.error("[演出定时发布] GEO索引重建失败（影响LBS查询）: {}", geoEx.getMessage(), geoEx);
-                }
-
-                // 【步骤3】发送开售通知给关注者（核心业务逻辑）
-                try {
-                    notifyFollowersForPublishedShows(publishedShows, now);
-                    log.info("[演出定时发布] 已发送关注者通知，共{}个演出", publishedShows.size());
-                } catch (Exception notifyEx) {
-                    log.error("[演出定时发布] 关注者通知失败: {}", notifyEx.getMessage(), notifyEx);
-                }
-
-            } else {
-                log.warn("[演出定时发布] 更新失败");
-            }
-        } else {
+        // 先取出待发布演出，再执行更新：更新后状态变为 ONLINE，
+        // 若更新后再按原条件查询会得到空列表，导致缓存清理、GEO 重建、关注者通知全部空转
+        List<Show> pendingShows = showService.list(queryWrapper);
+        if (pendingShows.isEmpty()) {
             log.debug("[演出定时发布] 无需发布的演出");
+            return;
+        }
+
+        UpdateWrapper<Show> updateWrapper = new UpdateWrapper<>();
+        updateWrapper.eq("status", ShowStatus.OFFLINE.getCode())
+                .isNotNull("scheduled_publish_time")
+                .le("scheduled_publish_time", now)
+                .set("status", ShowStatus.ONLINE.getCode())
+                .set("update_time", now);
+
+        boolean success = showService.update(updateWrapper);
+        if (!success) {
+            log.warn("[演出定时发布] 更新失败");
+            return;
+        }
+
+        log.info("[演出定时发布] 成功发布 {} 个演出", pendingShows.size());
+        List<Show> publishedShows = pendingShows;
+
+        // 【步骤1】清理缓存（Redis + Caffeine广播）
+        try {
+            for (Show show : publishedShows) {
+                if (show.getId() != null) {
+                    invalidateShowCache(show.getId());
+                }
+            }
+            log.info("[演出定时发布] 已清理 {} 个演出的缓存", publishedShows.size());
+        } catch (Exception cacheEx) {
+            log.warn("[演出定时发布] 缓存清理失败（不影响主流程）: {}", cacheEx.getMessage());
+        }
+
+        // 【步骤2】重建GEO地理位置索引（关键！确保LBS查询可用）
+        try {
+            rebuildGeoIndexForShows(publishedShows);
+            log.info("[演出定时发布] 已重建 {} 个演出的GEO索引", publishedShows.size());
+        } catch (Exception geoEx) {
+            log.error("[演出定时发布] GEO索引重建失败（影响LBS查询）: {}", geoEx.getMessage(), geoEx);
+        }
+
+        // 【步骤3】发送开售通知给关注者（核心业务逻辑）
+        try {
+            notifyFollowersForPublishedShows(publishedShows, now);
+            log.info("[演出定时发布] 已发送关注者通知，共{}个演出", publishedShows.size());
+        } catch (Exception notifyEx) {
+            log.error("[演出定时发布] 关注者通知失败: {}", notifyEx.getMessage(), notifyEx);
         }
     }
 
@@ -358,15 +365,15 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
                 Double longitude = show.getX();
                 Double latitude = show.getY();
 
-                // 仅对有地理位置信息的演出建立索引
-                if (longitude != null && latitude != null &&
+                // 仅对有地理位置信息的演出建立索引；索引按演出类型分桶，与下架/查询使用同一个 Key
+                if (show.getTypeId() != null && longitude != null && latitude != null &&
                     longitude != 0.0 && latitude != 0.0) {
 
                     stringRedisTemplate.opsForGeo().add(
-                            SHOW_GEO_KEY,
+                            SHOW_GEO_KEY + show.getTypeId(),
                             new RedisGeoCommands.GeoLocation<>(
                                     String.valueOf(show.getId()),
-                                    new org.springframework.data.geo.Point(latitude, longitude)
+                                    new org.springframework.data.geo.Point(longitude, latitude)
                             )
                     );
 
@@ -375,8 +382,8 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
                             show.getId(), latitude, longitude);
                 } else {
                     skipCount++;
-                    log.debug("[GEO重建] 跳过无位置信息的演出 - showId:{}, x:{}, y:{}",
-                            show.getId(), longitude, latitude);
+                    log.debug("[GEO重建] 跳过无位置或类型信息的演出 - showId:{}, typeId:{}, x:{}, y:{}",
+                            show.getId(), show.getTypeId(), longitude, latitude);
                 }
             } catch (Exception e) {
                 log.warn("[GEO重建] 单条索引添加失败 - showId:{}, error:{}", show.getId(), e.getMessage());
@@ -431,8 +438,8 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
                         // 构建通知消息体
                         com.echo.message.NotificationMessage notification = com.echo.message.NotificationMessage.builder()
                                 .userId(userId)
-                                .type(NotificationType.PAYMENT_SUCCESS)  // 支付成功通知类型
-                                .title("🎭 您关注的演出已开售")
+                                .type(NotificationType.SHOW_ON_SALE)
+                                .title("您关注的演出已开售")
                                 .content(String.format(
                                         "《%s》现已正式开售，快去抢购吧！",
                                         show.getName() != null ? show.getName() : "精彩演出"
@@ -443,7 +450,7 @@ public class ScheduledPublishServiceImpl implements IScheduledPublishService {
 
                         // 通过RocketMQ异步发送通知
                         rocketMQTemplate.convertAndSend(
-                                "notification-topic",
+                                com.echo.utils.MqConstants.NOTIFICATION_TOPIC,
                                 notification
                         );
 

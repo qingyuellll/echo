@@ -43,7 +43,6 @@ public interface IShowService extends IService<Show> {
      * @return 分页的演出列表
      */
     Result<?> queryShowByType(Integer typeId, com.echo.dto.PageQuery pageQuery, Double x, Double y);
-    Result<?> loadShowGeoData();
     Result<?> toggleFavorite(Long showId);
     Result<?> queryMyFavorites(Integer current);
 

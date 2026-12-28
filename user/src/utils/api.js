@@ -1,3 +1,9 @@
+// 迁移清理：旧版本 CSRF 存于 localStorage 跨标签共享会串号，现统一存 sessionStorage
+try {
+  localStorage.removeItem('csrfToken')
+  localStorage.removeItem('csrfTokenTime')
+} catch (_) { /* ignore */ }
+
 const BASE_URL = import.meta.env?.VITE_API_BASE_URL || '/api'
 
 let isRedirectingToLogin = false
@@ -32,15 +38,15 @@ async function request(url, options = {}, _retryCount = 0) {
   const token = sessionStorage.getItem('token')
   const MAX_CSRF_RETRY = 1  // CSRF Token刷新后最多重试1次
 
-  const CSRF_TOKEN_EXPIRY = 3600000  // CSRF Token有效期为1小时（单位：毫秒）
-  const csrfToken = localStorage.getItem('csrfToken') || ''
-  const csrfTokenTime = parseInt(localStorage.getItem('csrfTokenTime') || '0')
+  const CSRF_TOKEN_EXPIRY = 7200000  // 与后端 TOKEN_VALIDITY_SECONDS=7200s 对齐  // CSRF Token有效期为1小时（单位：毫秒）
+  const csrfToken = sessionStorage.getItem('csrfToken') || ''
+  const csrfTokenTime = parseInt(sessionStorage.getItem('csrfTokenTime') || '0')
   const csrfTokenValid = csrfToken && (Date.now() - csrfTokenTime < CSRF_TOKEN_EXPIRY)
 
   if (csrfToken && !csrfTokenValid) {
     console.warn('[API] CSRF Token已过期，清除并等待服务端刷新')
-    localStorage.removeItem('csrfToken')
-    localStorage.removeItem('csrfTokenTime')
+    sessionStorage.removeItem('csrfToken')
+    sessionStorage.removeItem('csrfTokenTime')
   }
 
   const activeCsrfToken = csrfTokenValid ? csrfToken : ''
@@ -126,6 +132,9 @@ async function request(url, options = {}, _retryCount = 0) {
         isRedirectingToLogin = true
         sessionStorage.removeItem('token')
         sessionStorage.removeItem('user')
+        sessionStorage.removeItem('csrfToken')
+        sessionStorage.removeItem('csrfTokenTime')
+        localStorage.removeItem('token')
 
         setTimeout(() => {
           const returnPath = window.location.pathname + window.location.search
@@ -189,8 +198,8 @@ async function request(url, options = {}, _retryCount = 0) {
 
     // 更新本地存储的 CSRF Token
     if (updatedCsrfToken) {
-      localStorage.setItem('csrfToken', updatedCsrfToken)
-      localStorage.setItem('csrfTokenTime', Date.now().toString())
+      sessionStorage.setItem('csrfToken', updatedCsrfToken)
+      sessionStorage.setItem('csrfTokenTime', Date.now().toString())
       console.log('[API] CSRF Token已更新:', updatedCsrfToken.substring(0, 8) + '...', '有效期为1小时')
     }
 
@@ -246,18 +255,19 @@ export const api = {
    */
   async refreshCsrfToken() {
     try {
-      const tokenBefore = localStorage.getItem('csrfToken')?.substring(0, 12) || '(空)'
+      const tokenBefore = sessionStorage.getItem('csrfToken')?.substring(0, 12) || '(空)'
       console.log('[API] 🔄 开始刷新CSRF Token... 当前Token:', tokenBefore)
 
       // 调用 GET /user/me 触发后端生成新Token
       const res = await request('/user/me', { method: 'GET' })
 
       if (res) {
-        const tokenAfter = localStorage.getItem('csrfToken')?.substring(0, 12) || '(空)'
-        const tokenTime = new Date(parseInt(localStorage.getItem('csrfTokenTime') || '0')).toLocaleTimeString()
+        const tokenAfter = sessionStorage.getItem('csrfToken')?.substring(0, 12) || '(空)'
+        const tokenTime = new Date(parseInt(sessionStorage.getItem('csrfTokenTime') || '0')).toLocaleTimeString()
 
-        if (tokenAfter !== '(空)' && tokenAfter !== tokenBefore) {
-          console.log('[API] ✅ CSRF Token刷新成功！')
+        // 后端在 Token 有效期内复用原 Token 仅续期，值不变同样代表刷新成功
+        if (tokenAfter !== '(空)') {
+          console.log('[API] ✅ CSRF Token刷新/续期成功！')
           console.log('   - 新Token:', tokenAfter + '...')
           console.log('   - 更新时间:', tokenTime)
           return true
@@ -280,9 +290,9 @@ export const api = {
    * @returns {Promise<void>}
    */
   async ensureCsrfToken() {
-    const CSRF_TOKEN_EXPIRY = 3600000  // 1小时
-    const csrfToken = localStorage.getItem('csrfToken') || ''
-    const csrfTokenTime = parseInt(localStorage.getItem('csrfTokenTime') || '0')
+    const CSRF_TOKEN_EXPIRY = 7200000  // 与后端 TOKEN_VALIDITY_SECONDS=7200s 对齐  // 1小时
+    const csrfToken = sessionStorage.getItem('csrfToken') || ''
+    const csrfTokenTime = parseInt(sessionStorage.getItem('csrfTokenTime') || '0')
     const isValid = csrfToken && (Date.now() - csrfTokenTime < CSRF_TOKEN_EXPIRY)
 
     if (!isValid) {
@@ -335,7 +345,14 @@ export const api = {
   },
 
   logout() {
-    return request('/user/logout', { method: 'POST' })
+    return request('/user/logout', { method: 'POST' }).finally(() => {
+      sessionStorage.removeItem('token')
+      sessionStorage.removeItem('csrfToken')
+      sessionStorage.removeItem('csrfTokenTime')
+      localStorage.removeItem('token')
+      localStorage.removeItem('csrfToken')
+      localStorage.removeItem('csrfTokenTime')
+    })
   },
 
   getMe() {
@@ -765,10 +782,6 @@ export const api = {
     }
 
     return request(url)
-  },
-
-  getSalesTrend(days = 7) {
-    return request(`/statistics/sales-trend?days=${days}`)
   },
 
   getUserProfile(userId) {

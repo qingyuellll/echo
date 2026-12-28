@@ -37,8 +37,11 @@ services:
       - --server-id=1
     volumes:
       - mysql-data:/var/lib/mysql
-      # 首次启动自动执行建表 + 灌数据（取自本地 echo 库的 dump）
-      - ./deploy/mysql-init:/docker-entrypoint-initdb.d:ro
+      # 首次启动自动执行：纯结构建表 01-schema.sql + Canal 复制账号 02-canal-user.sql（与 README/部署文档一致）
+      # 不整目录挂载，避免 01-echo-init.sql（含建表+演示数据的 dump）先执行后 01-schema.sql 报 Table already exists 中断初始化
+      # 如需本地演示数据，可在初始化完成后手动导入 deploy/mysql-init/01-echo-init.sql（注意其含 DROP TABLE）
+      - ./deploy/mysql-init/01-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./deploy/mysql-init/02-canal-user.sql:/docker-entrypoint-initdb.d/02-canal-user.sql:ro
     networks:
       - echo-net
     healthcheck:

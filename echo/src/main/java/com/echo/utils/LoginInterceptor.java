@@ -8,10 +8,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.lang.NonNull;
 import org.springframework.lang.Nullable;
+import org.springframework.http.server.PathContainer;
 import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.util.pattern.PathPattern;
+import org.springframework.web.util.pattern.PathPatternParser;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 登录认证拦截器
@@ -35,6 +40,29 @@ public class LoginInterceptor implements HandlerInterceptor {
 
     /** 响应内容类型 */
     private static final String CONTENT_TYPE_JSON = "application/json;charset=UTF-8";
+
+    private final List<PathPattern> authOptionalPatterns;
+    private final PathPatternParser pathPatternParser = new PathPatternParser();
+
+    /** 默认构造：不包含额外可选登录路径，保留直接 new LoginInterceptor() 的兼容行为 */
+    public LoginInterceptor() {
+        this(List.of());
+    }
+
+    /**
+     * @param authOptionalPaths 允许匿名访问的只读路径模式；仅 GET/HEAD/OPTIONS 生效，且 {id} 只匹配纯数字路径段
+     */
+    public LoginInterceptor(List<String> authOptionalPaths) {
+        this.authOptionalPatterns = new ArrayList<>();
+        if (authOptionalPaths != null) {
+            for (String pattern : authOptionalPaths) {
+                if (pattern != null && !pattern.trim().isEmpty()) {
+                    String normalized = pattern.replace("{id}", "{id:\\d+}");
+                    this.authOptionalPatterns.add(this.pathPatternParser.parse(normalized));
+                }
+            }
+        }
+    }
 
     // ==================== 核心拦截方法 ====================
 
@@ -71,7 +99,7 @@ public class LoginInterceptor implements HandlerInterceptor {
 
         logUserStatus(user, admin);
 
-        if (isNotLoggedIn(user, admin)) {
+        if (!isAuthOptionalRequest(request) && isNotLoggedIn(user, admin)) {
             return handleUnauthorized(request, response);
         }
 
@@ -121,6 +149,29 @@ public class LoginInterceptor implements HandlerInterceptor {
      *
      * @param request HTTP请求对象
      */
+
+    /**
+     * 可选登录接口仅对安全只读方法（GET/HEAD/OPTIONS）且路径模式匹配时匿名放行；
+     * 同路径的写方法（PUT/POST/DELETE 等）仍然强制校验登录。
+     */
+    private boolean isAuthOptionalRequest(HttpServletRequest request) {
+        String method = request.getMethod();
+        if (!("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method)
+                || "OPTIONS".equalsIgnoreCase(method))) {
+            return false;
+        }
+        if (authOptionalPatterns.isEmpty()) {
+            return false;
+        }
+        PathContainer path = PathContainer.parsePath(request.getRequestURI());
+        for (PathPattern pattern : authOptionalPatterns) {
+            if (pattern.matches(path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void logRequestInfo(HttpServletRequest request) {
         String requestUri = request.getRequestURI();
         String method = request.getMethod();

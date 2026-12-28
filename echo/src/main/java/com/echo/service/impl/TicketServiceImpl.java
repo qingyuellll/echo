@@ -109,14 +109,11 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
                 List<Ticket> cached = JSONUtil.toList(JSONUtil.parseArray(json), Ticket.class);
                 log.info("[查询票种] 缓存命中，showId:{}, 共{}个票种", showId, cached.size());
 
-                // 关键修复：即使缓存命中，也要为秒杀票同步Redis实时库存！
+                // 命中缓存时只需从 Redis 读取秒杀实时库存；销量、剩余库存、秒杀时间窗
+                // 均已在回源构建缓存时写入，不再额外执行 COUNT 与秒杀配置查询
                 refreshSeckillStockFromRedis(cached, "查询票种-缓存命中");
 
-                // 为缓存中的所有票种设置isSeckill标记（前端需要此字段判断票种类型）
-                setSeckillFlag(cached);
-
-
-                setSoldCountAndRemainingStock(cached);
+                refreshCachedRuntimeFields(cached);
 
                 return Result.ok(cached);
             }
@@ -610,22 +607,63 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
 
                         t.setBeginTime(seckillTicket.getBeginTime());
                         t.setEndTime(seckillTicket.getEndTime());
+                        t.setScheduledStartTime(seckillTicket.getScheduledStartTime());
 
                         LocalDateTime now = LocalDateTime.now();
-                        boolean isActive = seckillTicket.getBeginTime() != null &&
+                        // 定时开售的秒杀以 scheduledStartTime 为实际开始时间，未到点时 beginTime 仍是旧值
+                        LocalDateTime actualStartTime = seckillTicket.getActualStartTime();
+                        boolean isActive = actualStartTime != null &&
                                 seckillTicket.getEndTime() != null &&
-                                !now.isBefore(seckillTicket.getBeginTime()) &&
+                                !now.isBefore(actualStartTime) &&
                                 !now.isAfter(seckillTicket.getEndTime());
                         t.setIsActive(isActive);
 
-                        log.debug("[秒杀时间] ticketId:{}, beginTime:{}, endTime:{}, isActive:{}",
-                                t.getId(), seckillTicket.getBeginTime(), seckillTicket.getEndTime(), isActive);
+                        log.debug("[秒杀时间] ticketId:{}, actualStartTime:{}, endTime:{}, isActive:{}",
+                                t.getId(), actualStartTime, seckillTicket.getEndTime(), isActive);
                     }
                 } catch (Exception e) {
                     log.warn("[秒杀时间] 获取秒杀时间失败，ticketId:{}, error:{}", t.getId(), e.getMessage());
                 }
             } else {
                 t.setIsActive(t.getStatus() != null && t.getStatus() == 1);
+            }
+        }
+    }
+
+    /**
+     * 缓存命中时的运行时字段刷新：
+     * - 秒杀票：按缓存的 beginTime/scheduledStartTime/endTime 重算 isActive，并用刚读取的 Redis 库存回填 remainingStock
+     * - 普通票：isActive 由 status 决定，remainingStock 保持 stock
+     * 若命中旧格式缓存（缺少 extInfo/seckill 配置快照），回退一次回源补齐后返回
+     */
+    private void refreshCachedRuntimeFields(List<Ticket> tickets) {
+        if (tickets == null || tickets.isEmpty()) {
+            return;
+        }
+        boolean legacyCache = tickets.stream()
+                .anyMatch(t -> TicketType.isSeckill(t.getType()) && t.getExtInfo() == null);
+        if (legacyCache) {
+            setSeckillFlag(tickets);
+            setSoldCountAndRemainingStock(tickets);
+            return;
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        for (Ticket ticket : tickets) {
+            if (TicketType.isSeckill(ticket.getType())) {
+                LocalDateTime actualStart = ticket.getScheduledStartTime() != null
+                        ? ticket.getScheduledStartTime() : ticket.getBeginTime();
+                boolean active = actualStart != null
+                        && ticket.getEndTime() != null
+                        && !now.isBefore(actualStart)
+                        && !now.isAfter(ticket.getEndTime());
+                ticket.setIsActive(active);
+                if (ticket.getSeckillStock() != null) {
+                    ticket.setRemainingStock(ticket.getSeckillStock());
+                }
+            } else {
+                ticket.setIsActive(ticket.getStatus() != null && ticket.getStatus() == 1);
+                ticket.setRemainingStock(ticket.getStock() != null ? Math.max(0, ticket.getStock()) : 0);
             }
         }
     }
@@ -680,8 +718,9 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
                 ticket.setSoldCount(soldCount);
 
                 if (!TicketType.isSeckill(ticket.getType())) {
-                    int totalStock = ticket.getStock() != null ? ticket.getStock() : 0;
-                    int remaining = totalStock - soldCount;
+                    // tb_ticket.stock 本身就是当前剩余库存（下单预扣、取消/退款回补），
+                    // 不能再减 soldCount，否则会把已售数量重复扣一次，卖到一半用户端就显示售罄
+                    int remaining = ticket.getStock() != null ? ticket.getStock() : 0;
                     ticket.setRemainingStock(Math.max(0, remaining));
                 } else {
                     if (ticket.getSeckillStock() != null) {
@@ -1133,7 +1172,8 @@ public class TicketServiceImpl extends ServiceImpl<TicketMapper, Ticket> impleme
             }
 
             java.time.LocalDateTime now = java.time.LocalDateTime.now();
-            java.time.LocalDateTime beginTime = seckillTicket.getBeginTime();
+            // 定时开售的秒杀以 scheduledStartTime 为实际开始时间，未激活前 beginTime 仍是旧值
+            java.time.LocalDateTime beginTime = seckillTicket.getActualStartTime();
             java.time.LocalDateTime endTime = seckillTicket.getEndTime();
 
             java.time.Duration bufferTime = java.time.Duration.ofSeconds(5);

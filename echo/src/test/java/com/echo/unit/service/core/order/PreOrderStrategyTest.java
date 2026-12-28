@@ -141,7 +141,7 @@ class PreOrderStrategyTest {
         verify(redisWorker, times(3)).nextId("order");
         verify(seatService, times(3)).update();
         verify(seatUpdateChain, times(3)).update();
-        verify(stringRedisTemplate, times(3)).delete(anyString());
+        verify(seatService, times(3)).releaseSeatLockIfOwned(anyLong(), anyLong(), eq(1001L));
     }
 
     @Test
@@ -166,12 +166,18 @@ class PreOrderStrategyTest {
                 "第一张票应该扣除所有积分");
         assertEquals(discountAmount, subOrders.get(0).getDiscountAmount(),
                 "第一张票应该包含折扣金额");
+        assertEquals(pointsToUse, subOrders.get(0).getUsePoints(),
+                "持久化列 usePoints 第一张必须落库");
+        assertEquals((int) discountAmount, subOrders.get(0).getPointsDiscount(),
+                "持久化列 pointsDiscount 第一张必须落库");
 
         for (int i = 1; i < subOrders.size(); i++) {
             assertEquals(0, subOrders.get(i).getPointsUsed(),
                     "第" + (i + 1) + "张票不应该扣积分");
             assertEquals(0L, subOrders.get(i).getDiscountAmount(),
                     "第" + (i + 1) + "张票不应该有折扣");
+            assertEquals(0, subOrders.get(i).getUsePoints(), "非首单 usePoints 应为0");
+            assertEquals(0, subOrders.get(i).getPointsDiscount(), "非首单 pointsDiscount 应为0");
         }
 
         log.info("[PASS] 积分抵扣逻辑正确 - 仅第一张票扣{}积分", pointsToUse);

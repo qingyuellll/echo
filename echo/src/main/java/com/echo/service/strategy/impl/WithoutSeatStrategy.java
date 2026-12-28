@@ -116,9 +116,14 @@ public class WithoutSeatStrategy implements SeatStrategy {
             if (i == 0) {
                 subOrder.setPointsUsed(pointsToUse);
                 subOrder.setDiscountAmount(discountAmount);
+                // 持久化字段：use_points 和 points_discount（单位：分），此前漏设导致落库恒为0
+                subOrder.setUsePoints(pointsToUse);
+                subOrder.setPointsDiscount(discountAmount > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) discountAmount);
             } else {
                 subOrder.setPointsUsed(0);
                 subOrder.setDiscountAmount(0L);
+                subOrder.setUsePoints(0);
+                subOrder.setPointsDiscount(0);
             }
 
             // Step4: 生成核销码（同一循环内生成）
@@ -128,7 +133,7 @@ public class WithoutSeatStrategy implements SeatStrategy {
             subOrders.add(subOrder);
             
             log.info("[无座票支付拆单] [OK] 子订单创建成功 - orderId:{}, 核销码:{}, 序号:{}/{}",
-                    realOrderId, verificationCode, (i + 1), quantity);
+                    realOrderId, OrderUtils.maskCode(verificationCode), (i + 1), quantity);
         }
 
         log.info("[无座票支付拆单] [OK] 全部完成 - tempId:{}, 共构建{}个子订单",

@@ -405,31 +405,6 @@ public class ShowServiceImpl extends ServiceImpl<ShowMapper, Show> implements IS
     }
 
     @Override
-    public Result<?> loadShowGeoData() {
-        log.info("[GEO加载] 开始将演出坐标加载到Redis GEO索引");
-        List<Show> showList = list();
-        if (showList.isEmpty()) return Result.fail(AppMessages.SHOW_NO_DATA);
-
-        Map<Long, List<Show>> typeShowMap = new HashMap<>();
-        for (Show show : showList) {
-            if (show.getX() == null || show.getY() == null) continue;
-            typeShowMap.computeIfAbsent(show.getTypeId(), k -> new ArrayList<>()).add(show);
-        }
-
-        int totalCount = 0;
-        for (Map.Entry<Long, List<Show>> entry : typeShowMap.entrySet()) {
-            String geoKey = SHOW_GEO_KEY + entry.getKey();
-            stringRedisTemplate.delete(geoKey);
-            for (Show show : entry.getValue()) {
-                stringRedisTemplate.opsForGeo().add(geoKey, new Point(show.getX(), show.getY()), show.getId().toString());
-                totalCount++;
-            }
-        }
-        log.info("[GEO加载完成] 共加载{}个演出坐标到Redis", totalCount);
-        return Result.ok(AppMessages.format(AppMessages.SHOW_GEO_LOAD_SUCCESS, totalCount));
-    }
-
-    @Override
     public Result<?> toggleFavorite(Long showId) {
         UserDTO user = UserHolder.getUser();
         if (user == null) {
