@@ -93,6 +93,18 @@ public class RedisConfig {
     }
 
     @Bean
+    public DefaultRedisScript<Long> seckillOrphanReclaimScript() {
+        log.info("[Redis初始化] 加载秒杀孤儿回收Lua脚本: lua/seckill_orphan_reclaim.lua");
+        return scriptFrom("lua/seckill_orphan_reclaim.lua");
+    }
+
+    @Bean
+    public DefaultRedisScript<Long> seckillRebuildScript() {
+        log.info("[Redis初始化] 加载秒杀缓存重建Lua脚本: lua/seckill_rebuild.lua");
+        return scriptFrom("lua/seckill_rebuild.lua");
+    }
+
+    @Bean
     public DefaultRedisScript<Long> rateLimitScript() {
         log.info("[Redis初始化] 加载限流Lua脚本: lua/rate_limit.lua（令牌桶实现）");
         return scriptFrom("lua/rate_limit.lua");

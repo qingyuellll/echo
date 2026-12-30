@@ -64,16 +64,18 @@ public class SeckillStockGuard {
             for (SeckillTicket ticket : activeTickets) {
                 Long ticketId = ticket.getTicketId();
                 String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
-                Boolean hasKey = stringRedisTemplate.hasKey(stockKey);
-                if (Boolean.TRUE.equals(hasKey)) {
+                String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
+                boolean stockMissing = !Boolean.TRUE.equals(stringRedisTemplate.hasKey(stockKey));
+                boolean orderMissing = !Boolean.TRUE.equals(stringRedisTemplate.hasKey(orderKey));
+                if (!stockMissing && !orderMissing) {
                     continue;
                 }
 
-                // SETNX原子重建：与Lua扣减并发时，迟到的写入会被拒绝，已扣减计数保持原值
+                // 两个Key任一缺失都从MySQL快照重建：库存按剩余库存减去在途预订单，集合写入有效订单与在途用户
                 seckillTicketService.preloadSeckillStock(ticketId);
                 rebuiltCount++;
-                log.warn("[秒杀库存守卫] 活动进行中且库存key缺失，已执行原子重建 - ticketId:{}, DB库存:{}",
-                        ticketId, ticket.getStock());
+                log.warn("[秒杀库存守卫] 活动进行中且秒杀Key缺失，已执行快照重建 - ticketId:{}, 库存Key缺失:{}, 已购集合缺失:{}, DB库存:{}",
+                        ticketId, stockMissing, orderMissing, ticket.getStock());
             }
 
             if (rebuiltCount > 0) {

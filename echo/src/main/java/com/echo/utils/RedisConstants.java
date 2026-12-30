@@ -257,6 +257,9 @@ public final class RedisConstants {
         public static final String STOCK_KEY = "seckill:stock:";
         public static final String ORDER_KEY = "seckill:order:";
         public static final String PENDING_PRE_ORDER_KEY = "pending:pre_order:";
+        /** 秒杀在途扣减集合：ZSET（key=PENDING_KEY+ticketId），member=userId，score=扣减时间戳毫秒。
+         *  扣减时写入，写入管道建单成功或补偿回滚时移除；对账任务只扫描超过最小年龄的成员 */
+        public static final String PENDING_KEY = "seckill:pending:";
 
         // ==================== 排队模式 ====================
         /** 排队队列：ZSET（key=QUEUE_KEY+ticketId），member=userId，score=入队时间戳（去重+FIFO） */

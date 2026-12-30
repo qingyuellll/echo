@@ -57,20 +57,17 @@ public class PreOrderTimeoutScheduler {
     /** 分布式锁Key(秒杀对账) */
     private static final String RECONCILE_LOCK_KEY = "seckill:reconcile:lock";
 
-    /** 孤儿记录最小年龄(分钟)，避免误杀正在处理的订单 */
+    /** 孤儿记录最小年龄(分钟)：在途扣减登记早于该阈值的记录才进入回查 */
     private static final int ORPHAN_AGE_MINUTES = 10;
 
-    /** 单次最多处理孤儿记录数 */
-    private static final int MAX_ORPHANS_PER_RUN = 20;
+    /** 单轮最多回查的在途候选数：限制每轮Redis扫描量与MySQL回查量 */
+    private static final int MAX_CANDIDATES_PER_RUN = 200;
 
     /** 定时任务执行间隔(毫秒)-秒杀对账 */
     private static final long RECONCILE_SCHEDULE_INTERVAL_MS = 120000;
 
     /** 默认购买数量 */
     private static final int DEFAULT_QUANTITY = 1;
-
-    /** Grace Key前缀(防误杀) */
-    private static final String GRACE_KEY_PREFIX = "seckill:grace:";
 
     /** 有主订单状态集合(用于孤儿检测)
      * <p>
@@ -116,9 +113,9 @@ public class PreOrderTimeoutScheduler {
     @Resource
     private com.echo.component.OrderTimeoutCompensator orderTimeoutCompensator;
 
-    /** 孤儿回收用秒杀退款 Lua：库存Key不存在时返回 -1，不会凭空创建或虚增库存 */
+    /** 孤儿回收 Lua：库存Key不存在返回 -1；购买标记已消失返回 -3，重复执行保持库存原值 */
     @Resource
-    private DefaultRedisScript<Long> seckillRefundScript;
+    private DefaultRedisScript<Long> seckillOrphanReclaimScript;
 
     /** 总扫描数 */
     private long totalScannedCount = 0L;
@@ -411,8 +408,18 @@ public class PreOrderTimeoutScheduler {
                 return;
             }
 
+            long cutoffMillis = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(ORPHAN_AGE_MINUTES);
             ReconcileStats stats = new ReconcileStats();
-            processAllSeckillTickets(seckillTickets, stats);
+            for (SeckillTicket st : seckillTickets) {
+                if (stats.totalCandidates >= MAX_CANDIDATES_PER_RUN) {
+                    log.warn("[秒杀对账] 本轮回查已达上限{}，剩余记录下一轮处理", MAX_CANDIDATES_PER_RUN);
+                    break;
+                }
+                if (st.getTicketId() == null) {
+                    continue;
+                }
+                reconcileSingleTicket(st.getTicketId(), cutoffMillis, stats);
+            }
             logReconcileSummary(stats);
 
         } catch (Exception e) {
@@ -424,89 +431,101 @@ public class PreOrderTimeoutScheduler {
     }
 
     /**
-     * 处理所有秒杀票的对账
+     * 对账单个秒杀票：读取在途扣减集合中登记时间早于最小年龄的成员，批量回查MySQL
+     * <p>
+     * 每批候选只发起 2 条批量 SQL（预订单、正式订单各一条），Redis读取量与MySQL查询量都由
+     * MAX_CANDIDATES_PER_RUN 封顶，与已购集合总量无关。
      *
-     * @param seckillTickets 秒杀票列表
-     * @param stats         统计信息
+     * @param ticketId     票种ID
+     * @param cutoffMillis 进入回查的时间上限（当前时间减最小年龄）
+     * @param stats        统计信息
      */
-    private void processAllSeckillTickets(List<SeckillTicket> seckillTickets, ReconcileStats stats) {
-        for (SeckillTicket st : seckillTickets) {
-            if (stats.totalOrphansFound >= MAX_ORPHANS_PER_RUN) {
-                log.warn("[秒杀对账] 已达上限{}，剩余下轮处理", MAX_ORPHANS_PER_RUN);
-                break;
-            }
-
-            processSingleSeckillTicket(st, stats);
-        }
-    }
-
-    /**
-     * 处理单个秒杀票的对账
-     *
-     * @param st    秒杀票
-     * @param stats 统计信息
-     */
-    private void processSingleSeckillTicket(SeckillTicket st, ReconcileStats stats) {
-        Long ticketId = st.getTicketId();
-        Set<String> userIdsInRedis = queryUserIdsFromRedis(ticketId);
-
-        if (userIdsInRedis == null || userIdsInRedis.isEmpty()) {
+    private void reconcileSingleTicket(Long ticketId, long cutoffMillis, ReconcileStats stats) {
+        String pendingKey = RedisConstants.Seckill.PENDING_KEY + ticketId;
+        int remainingBudget = MAX_CANDIDATES_PER_RUN - stats.totalCandidates;
+        if (remainingBudget <= 0) {
             return;
         }
 
-        for (String userIdStr : userIdsInRedis) {
-            if (stats.totalOrphansFound >= MAX_ORPHANS_PER_RUN) {
-                break;
-            }
-
-            processSingleUserRecord(ticketId, userIdStr, stats);
-        }
-    }
-
-    /**
-     * 从Redis查询已购用户集合
-     *
-     * @param ticketId 票种ID
-     * @return 用户ID字符串集合
-     */
-    private Set<String> queryUserIdsFromRedis(Long ticketId) {
+        Set<String> rawMembers;
         try {
-            String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
-            return stringRedisTemplate.opsForSet().members(orderKey);
+            rawMembers = stringRedisTemplate.opsForZSet()
+                    .rangeByScore(pendingKey, 0, cutoffMillis, 0, remainingBudget);
         } catch (Exception e) {
-            log.error("[秒杀对账] 读取Redis失败 - ticketId:{}, error:{}", ticketId, e.getMessage());
-            return Collections.emptySet();
+            log.error("[秒杀对账] 读取在途集合失败 - ticketId:{}, error:{}", ticketId, e.getMessage());
+            return;
+        }
+        if (rawMembers == null || rawMembers.isEmpty()) {
+            return;
+        }
+
+        List<Long> candidateUserIds = new ArrayList<>();
+        for (String member : rawMembers) {
+            Long userId = parseUserId(member, ticketId);
+            if (userId != null) {
+                candidateUserIds.add(userId);
+            }
+        }
+        if (candidateUserIds.isEmpty()) {
+            return;
+        }
+        stats.totalCandidates += candidateUserIds.size();
+
+        Set<Long> coveredUserIds = new HashSet<>();
+        coveredUserIds.addAll(queryUserIdsWithActivePreOrder(ticketId, candidateUserIds));
+        coveredUserIds.addAll(queryUserIdsWithActiveTicketOrder(ticketId, candidateUserIds));
+
+        List<String> settledMembers = new ArrayList<>();
+        for (Long userId : candidateUserIds) {
+            if (coveredUserIds.contains(userId)) {
+                settledMembers.add(String.valueOf(userId));
+                continue;
+            }
+            stats.totalOrphansFound++;
+            log.warn("[秒杀对账] 发现孤儿记录 - ticketId:{}, userId:{}", ticketId, userId);
+            rollbackOrphanRecord(ticketId, String.valueOf(userId), userId, pendingKey, stats);
+        }
+
+        if (!settledMembers.isEmpty()) {
+            try {
+                stringRedisTemplate.opsForZSet().remove(pendingKey, settledMembers.toArray(new Object[0]));
+            } catch (Exception e) {
+                log.warn("[秒杀对账] 清理已落库成员失败 - ticketId:{}, count:{}, error:{}",
+                        ticketId, settledMembers.size(), e.getMessage());
+            }
         }
     }
 
     /**
-     * 处理单个用户的记录(检测是否为孤儿记录)
-     *
-     * @param ticketId  票种ID
-     * @param userIdStr 用户ID(字符串)
-     * @param stats    统计信息
+     * 批量查询仍有在途预订单（待支付/取消处理中）的用户
      */
-    private void processSingleUserRecord(Long ticketId, String userIdStr, ReconcileStats stats) {
-        Long userId = parseUserId(userIdStr, ticketId);
-        if (userId == null) {
-            return;
-        }
+    private Set<Long> queryUserIdsWithActivePreOrder(Long ticketId, List<Long> userIds) {
+        List<PreOrder> rows = preOrderService.list(new QueryWrapper<PreOrder>()
+                .select("user_id")
+                .eq("ticket_id", ticketId)
+                .in("user_id", userIds)
+                .in("status", 0, 5)
+                .groupBy("user_id"));
+        return rows == null ? Collections.emptySet() : rows.stream()
+                .map(PreOrder::getUserId)
+                .filter(Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+    }
 
-        if (isWithinGracePeriod(ticketId, userId)) {
-            return;
-        }
-
-        if (hasValidPreOrder(userId, ticketId)) {
-            return;
-        }
-
-        if (hasValidTicketOrder(userId, ticketId)) {
-            return;
-        }
-
-        stats.totalOrphansFound++;
-        log.warn("[秒杀对账] 发现孤儿记录 - ticketId:{}, userId:{}", ticketId, userId);
-        rollbackOrphanRecord(ticketId, userIdStr, userId, stats);
+    /**
+     * 批量查询已形成正式订单的用户
+     */
+    private Set<Long> queryUserIdsWithActiveTicketOrder(Long ticketId, List<Long> userIds) {
+        List<TicketOrder> rows = ticketOrderService.list(new QueryWrapper<TicketOrder>()
+                .select("user_id")
+                .eq("ticket_id", ticketId)
+                .in("user_id", userIds)
+                .in("status", VALID_ORDER_STATUSES)
+                .groupBy("user_id"));
+        return rows == null ? Collections.emptySet() : rows.stream()
+                .map(TicketOrder::getUserId)
+                .filter(Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
     }
 
     /**
@@ -530,77 +549,23 @@ public class PreOrderTimeoutScheduler {
     }
 
     /**
-     * 检查是否在宽限期内(防误杀)
+     * 回滚孤儿记录：Lua以购买标记是否存在为唯一裁决，重复执行保持库存原值
      *
-     * @param ticketId 票种ID
-     * @param userId  用户ID
-     * @return true=在宽限期内(应跳过), false=已过宽限期
+     * @param ticketId   票种ID
+     * @param userIdStr  用户ID字符串
+     * @param userId     用户ID
+     * @param pendingKey 在途扣减集合Key
+     * @param stats      统计信息
      */
-    private boolean isWithinGracePeriod(Long ticketId, Long userId) {
-        try {
-            String graceKey = GRACE_KEY_PREFIX + ticketId + ":" + userId;
-            Boolean exists = stringRedisTemplate.hasKey(graceKey);
-            if (Boolean.TRUE.equals(exists)) {
-                log.debug("[秒杀对账] grace key存在，跳过 - ticketId:{}, userId:{}", ticketId, userId);
-                return true;
-            }
-        } catch (Exception e) {
-            log.warn("[秒杀对账] 检查grace key异常 - ticketId:{}, userId:{}, error:{}", ticketId, userId, e.getMessage());
-        }
-        return false;
-    }
-
-    /**
-     * 检查是否存在有效的预订单
-     *
-     * @param userId   用户ID
-     * @param ticketId 票种ID
-     * @return true=存在有效预订单
-     */
-    private boolean hasValidPreOrder(Long userId, Long ticketId) {
-        return preOrderService.count(
-                new QueryWrapper<PreOrder>()
-                        .eq("user_id", userId)
-                        .eq("ticket_id", ticketId)
-                        // 0=待支付、5=取消处理中：预订单行存在说明有在途流程负责释放资源。
-                        // 4=已取消是旧链路遗留的终态行，不持有在途流程，不再作为跳过孤儿回收的依据
-                        .in("status", 0, 5)
-        ) > 0;
-    }
-
-    /**
-     * 检查是否存在有效的正式订单
-     *
-     * @param userId   用户ID
-     * @param ticketId 票种ID
-     * @return true=存在有效订单
-     */
-    private boolean hasValidTicketOrder(Long userId, Long ticketId) {
-        return ticketOrderService.count(
-                new QueryWrapper<TicketOrder>()
-                        .eq("user_id", userId)
-                        .eq("ticket_id", ticketId)
-                        .in("status", VALID_ORDER_STATUSES)
-        ) > 0;
-    }
-
-    /**
-     * 回滚孤儿记录(Lua原子操作)
-     *
-     * @param ticketId  票种ID
-     * @param userIdStr 用户ID字符串
-     * @param userId    用户ID
-     * @param stats    统计信息
-     */
-    private void rollbackOrphanRecord(Long ticketId, String userIdStr, Long userId, ReconcileStats stats) {
+    private void rollbackOrphanRecord(Long ticketId, String userIdStr, Long userId,
+                                      String pendingKey, ReconcileStats stats) {
         try {
             String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
             String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
 
-            // 复用带库存Key存在性校验的退款脚本：Key缺失时返回 -1 而不执行 INCRBY，避免凭空建键
             Long result = stringRedisTemplate.execute(
-                    seckillRefundScript,
-                    Arrays.asList(stockKey, orderKey),
+                    seckillOrphanReclaimScript,
+                    Arrays.asList(stockKey, orderKey, pendingKey),
                     userIdStr,
                     "1"
             );
@@ -609,11 +574,11 @@ public class PreOrderTimeoutScheduler {
                 stats.totalOrphansRolledBack++;
                 log.info("[秒杀对账] 孤儿已回滚 - ticketId:{}, userId:{}", ticketId, userId);
             } else {
-                log.warn("[秒杀对账] 孤儿回滚跳过（库存Key不存在或数据异常） - ticketId:{}, userId:{}, result:{}",
+                log.warn("[秒杀对账] 孤儿回滚跳过（库存Key缺失/数据异常/购买标记已消失） - ticketId:{}, userId:{}, result:{}",
                         ticketId, userId, result);
             }
         } catch (Exception e) {
-            log.error("[秒杀对账] 回滚失败 - ticketId:{}, userId:{}, error:{}", ticketId, userId, e.getMessage(), e);
+            log.error("[秒杀对账] 回滚失败 - ticketId:{}, userId:{}, error:{}", ticketId, userId, e.getMessage());
         }
     }
 
@@ -624,10 +589,10 @@ public class PreOrderTimeoutScheduler {
      */
     private void logReconcileSummary(ReconcileStats stats) {
         if (stats.totalOrphansFound > 0) {
-            log.info("[秒杀对账-完成] 发现孤儿:{}, 回滚成功:{}",
-                    stats.totalOrphansFound, stats.totalOrphansRolledBack);
+            log.info("[秒杀对账-完成] 回查候选:{}, 发现孤儿:{}, 回滚成功:{}",
+                    stats.totalCandidates, stats.totalOrphansFound, stats.totalOrphansRolledBack);
         } else {
-            log.debug("[秒杀对账] 未发现孤儿，数据一致");
+            log.debug("[秒杀对账] 本轮回查候选:{}，未发现孤儿", stats.totalCandidates);
         }
     }
 
@@ -707,6 +672,7 @@ public class PreOrderTimeoutScheduler {
      * 对账统计信息(内部使用)
      */
     private static class ReconcileStats {
+        int totalCandidates = 0;
         int totalOrphansFound = 0;
         int totalOrphansRolledBack = 0;
     }

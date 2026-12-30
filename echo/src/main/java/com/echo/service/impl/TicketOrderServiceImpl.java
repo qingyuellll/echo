@@ -574,15 +574,14 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
 
             String seckillStockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
             String seckillOrderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
-            String seckillGraceKey = "seckill:grace:" + ticketId + ":" + userId;
+            String seckillPendingKey = RedisConstants.Seckill.PENDING_KEY + ticketId;
 
             Long result = stringRedisTemplate.execute(
                     seckillScript,
-                    java.util.Arrays.asList(seckillStockKey, seckillOrderKey, seckillGraceKey),
+                    java.util.Arrays.asList(seckillStockKey, seckillOrderKey, seckillPendingKey),
                     String.valueOf(ticketId),
                     String.valueOf(userId),
-                    String.valueOf(quantity),
-                    "30");
+                    String.valueOf(quantity));
 
             log.info("[秒杀队列] Lua脚本执行结果:{}, ticketId:{}, userId:{}, quantity:{}",
                     result, ticketId, userId, quantity);
@@ -685,6 +684,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         private final String resultKey;
         private final String stockKey;
         private final String orderKey;
+        private final String pendingKey;
         private final String pendingPreOrderKey;
         /** 请求级幂等键：成功推SUCCESS（重放直接跳过），补偿推FAILED（显式允许重做） */
         private final String idemKey;
@@ -705,6 +705,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             this.resultKey = resultKey;
             this.stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
             this.orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
+            this.pendingKey = RedisConstants.Seckill.PENDING_KEY + ticketId;
             this.pendingPreOrderKey = RedisConstants.PENDING_PRE_ORDER + tempId;
             this.idemKey = RedisConstants.Seckill.buildIdemKey(ticketId, userId);
         }
@@ -716,10 +717,21 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             preOrderSaved = true; // 先标记再写入：半提交（超时但已提交）也纳入补偿范围
             try {
                 preOrderService.save(preOrder);
+                // 预订单已落库，撤出在途集合：对账只处理尚未落库、超过最小年龄的扣减记录
+                removePendingMember(pendingKey, userId);
                 return true;
             } catch (Exception e) {
                 compensate("建单落库失败", "系统繁忙，请稍后重试", e);
                 return false;
+            }
+        }
+
+        private void removePendingMember(String pendingKey, Long userId) {
+            try {
+                stringRedisTemplate.opsForZSet().remove(pendingKey, String.valueOf(userId));
+            } catch (Exception e) {
+                log.warn("[秒杀在途] 移除成员失败（对账按最小年龄继续处理）- ticketId:{}, userId:{}, error:{}",
+                        ticketId, userId, e.getMessage());
             }
         }
 
@@ -798,6 +810,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
          * 同步异常立即补偿；异步onException提交带重试的补偿任务（无人值守路径必须自带重试）
          */
         boolean sendOrderMessage() {
+            boolean pendingCounted = false;
             try {
                 java.util.Map<String, Object> seckillMsgBody = new java.util.HashMap<>();
                 seckillMsgBody.put("tempId", tempId);
@@ -805,17 +818,21 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                 seckillMsgBody.put("ticketId", ticketId);
                 seckillMsgBody.put("seatIds", seatIds);
 
+                markMqPendingStart();
+                pendingCounted = true;
                 rocketMQTemplate.asyncSend(
                         MqConstants.SECKILL_ORDER_TOPIC,
                         org.springframework.messaging.support.MessageBuilder.withPayload(seckillMsgBody).build(),
                         new SendCallback() {
                             @Override
                             public void onSuccess(SendResult sendResult) {
+                                markMqPendingEnd();
                                 log.info("[MQ发送成功] 秒杀预订单消息已发送，tempId:{}, msgId:{}", tempId, sendResult.getMsgId());
                             }
 
                             @Override
                             public void onException(Throwable e) {
+                                markMqPendingEnd();
                                 log.error("[MQ发送失败] 秒杀预订单消息发送失败，提交异步补偿回滚任务，tempId:{}", tempId, e);
                                 compensateAsyncWithRetry(e);
                             }
@@ -824,6 +841,9 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                         MqConstants.ORDER_TIMEOUT_DELAY_LEVEL);
                 return true;
             } catch (Exception mqSendEx) {
+                if (pendingCounted) {
+                    markMqPendingEnd();
+                }
                 log.error("[MQ发送异常] 秒杀预订单消息发送同步异常，立即同步补偿回滚，tempId:{}, error:{}",
                         tempId, mqSendEx.getMessage());
                 compensate("MQ发送异常", "系统繁忙，请稍后重试", mqSendEx);
@@ -916,7 +936,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             if (!redisRolledBack) {
                 try {
                     Long rollbackResult = stringRedisTemplate.execute(seckillRollbackScript,
-                            java.util.Arrays.asList(stockKey, orderKey, pendingPreOrderKey),
+                            java.util.Arrays.asList(stockKey, orderKey, pendingPreOrderKey, pendingKey),
                             String.valueOf(userId), String.valueOf(quantity));
                     if (rollbackResult != null && rollbackResult == 0) {
                         redisRolledBack = true;
@@ -2802,18 +2822,20 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
     private void rollbackSeckillRedisFull(Long ticketId, Long userId, int quantity) {
         String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
         String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
+        String pendingKey = RedisConstants.Seckill.PENDING_KEY + ticketId;
         String userValue = String.valueOf(userId);
         String qtyStr = String.valueOf(quantity);
 
         String luaScript =
                 "local stock = redis.call('INCRBY', KEYS[1], ARGV[1]) " +
                 "redis.call('SREM', KEYS[2], ARGV[2]) " +
+                "redis.call('ZREM', KEYS[3], ARGV[2]) " +
                 "return stock";
 
         try {
             Long newStock = stringRedisTemplate.execute(
                     new org.springframework.data.redis.core.script.DefaultRedisScript<>(luaScript, Long.class),
-                    java.util.Arrays.asList(stockKey, orderKey),
+                    java.util.Arrays.asList(stockKey, orderKey, pendingKey),
                     qtyStr, userValue);
             log.warn("[秒杀Redis完整补偿] MySQL扣减失败，已恢复库存+清除用户标记，ticketId:{}, userId:{}, 恢复数量:{}, 当前Redis库存:{}",
                     ticketId, userId, quantity, newStock);
@@ -2835,13 +2857,44 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                 log.error("[秒杀Redis补偿] 清除用户购买标记失败，ticketId:{}, userId:{}, error:{}",
                         ticketId, userId, ex3.getMessage(), ex3);
             }
+            try {
+                stringRedisTemplate.opsForZSet().remove(pendingKey, userValue);
+            } catch (Exception ex4) {
+                log.error("[秒杀Redis补偿] 移除在途成员失败，ticketId:{}, userId:{}, error:{}",
+                        ticketId, userId, ex4.getMessage(), ex4);
+            }
+        }
+    }
+
+    /** 秒杀订单MQ在途消息计数：入队发送前自增，回调成功后自减，供入口积压检查使用 */
+    private static final String MQ_PENDING_COUNT_KEY = "mq:seckill:pending:count";
+
+    private void markMqPendingStart() {
+        try {
+            Long current = stringRedisTemplate.opsForValue().increment(MQ_PENDING_COUNT_KEY);
+            if (current != null && current == 1L) {
+                stringRedisTemplate.expire(MQ_PENDING_COUNT_KEY, 300, TimeUnit.SECONDS);
+            }
+        } catch (Exception e) {
+            log.warn("[MQ在途计数] 自增失败（入口积压检查降级）:{}", e.getMessage());
+        }
+    }
+
+    private void markMqPendingEnd() {
+        try {
+            Long current = stringRedisTemplate.opsForValue().decrement(MQ_PENDING_COUNT_KEY);
+            if (current != null && current < 0) {
+                stringRedisTemplate.opsForValue().set(MQ_PENDING_COUNT_KEY, "0");
+            }
+        } catch (Exception e) {
+            log.warn("[MQ在途计数] 自减失败（计数将按TTL清理）:{}", e.getMessage());
         }
     }
 
     private boolean isMqOverloaded() {
         try {
             long maxPendingMsgs = 1000;
-            String pendingKey = "mq:seckill:pending:count";
+            String pendingKey = MQ_PENDING_COUNT_KEY;
             String pendingCountStr = stringRedisTemplate.opsForValue().get(pendingKey);
 
             if (pendingCountStr != null && !pendingCountStr.trim().isEmpty()) {
