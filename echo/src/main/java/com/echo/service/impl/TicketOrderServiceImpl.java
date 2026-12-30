@@ -109,9 +109,7 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
     @Resource
     private DefaultRedisScript<Long> seckillIdemScript;
 
-    @Resource
-    private DefaultRedisScript<Long> seckillRollbackScript;
-
+    /** 秒杀幂等回滚脚本：管道补偿、用户取消、超时取消统一按预订单号幂等回补库存 */
     @Resource
     private DefaultRedisScript<Long> seckillRollbackIdempotentScript;
 
@@ -184,9 +182,11 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
      * 3. 发送RocketMQ异步消息创建订单
      * <p>
      * Lua脚本（seckill.lua）：
-     *   Redis KEYS[1] = seckill:stock:{ticketId}   → GET 校验库存
-     *   Redis KEYS[2] = seckill:order:{ticketId}   → SISMEMBER 校验重复下单
-     *   返回码：0=秒杀成功, 1=库存不足, 2=重复下单
+     *   Redis KEYS[1] = seckill:stock:{ticketId}   → GET/DECRBY 校验并扣减库存
+     *   Redis KEYS[2] = seckill:order:{ticketId}   → SISMEMBER 校验重复下单，成功后 SADD 购买标记
+     *   Redis KEYS[3] = seckill:pending:{ticketId} → 成功后 ZADD 在途登记，score=扣减时刻毫秒
+     *   ARGV[1] = userId，ARGV[2] = quantity
+     *   返回码：0=秒杀成功, 1=库存不足, 2=重复下单, 3=参数非法
      * <p>
      * 防重与削峰策略（层层递进）：
      * - 本地限流: JVM级令牌桶 seckillLocalLimiter（容量2000，1000 token/秒），被拒绝的流量不穿透到Redis
@@ -364,7 +364,8 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             return Result.fail("秒杀活动准备中，请稍后再试");
         }
 
-        int quantity = (seatIds != null && !seatIds.isEmpty()) ? seatIds.size() : 1;
+        // 秒杀票业务规则：每人限购1张，单次扣减数量固定为1
+        int quantity = 1;
 
         // 复用入口已加载的票种缓存（原此处重复查库一次）
         boolean isSeckillWithSeats = ticket != null && Boolean.TRUE.equals(ticket.getHasSeats());
@@ -378,6 +379,12 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             log.warn("[秒杀拒绝] 无座秒杀票不应传座位ID，ticketId:{}, hasSeats:{}, seatIds.size:{}",
                     ticketId, false, seatIds.size());
             return Result.fail("无座秒杀票不需要选择座位");
+        }
+
+        if (seatIds != null && seatIds.size() > 1) {
+            log.warn("[秒杀拒绝] 秒杀票每人限购1张，seatIds.size:{} - ticketId:{}, userId:{}",
+                    seatIds.size(), ticketId, userId);
+            return Result.fail(AppMessages.ORDER_SECKILL_LIMIT_1);
         }
 
         if (isMqOverloaded()) {
@@ -576,10 +583,10 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             String seckillOrderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
             String seckillPendingKey = RedisConstants.Seckill.PENDING_KEY + ticketId;
 
+            // 与 lua/seckill.lua 的参数契约一致：ARGV[1]=userId，ARGV[2]=quantity
             Long result = stringRedisTemplate.execute(
                     seckillScript,
                     java.util.Arrays.asList(seckillStockKey, seckillOrderKey, seckillPendingKey),
-                    String.valueOf(ticketId),
                     String.valueOf(userId),
                     String.valueOf(quantity));
 
@@ -931,26 +938,18 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                         stage, preOrderSaved, cacheWritten, seatsPreOccupied, ticketId, userId, tempId, cause);
             }
 
-            // 1) Redis侧原子回滚：库存+购买标记+预订单缓存
-            //    redisRolledBack防重入：重试路径不会二次INCRBY造成库存超回
+            // 1) Redis侧幂等回滚：与用户取消、超时取消共用 seckill:rollback:done:{tempId} 幂等凭证；
+            //    网络超时通过重试同一脚本确认结果，库存回补以幂等Key与购买标记共同裁决
             if (!redisRolledBack) {
-                try {
-                    Long rollbackResult = stringRedisTemplate.execute(seckillRollbackScript,
-                            java.util.Arrays.asList(stockKey, orderKey, pendingPreOrderKey, pendingKey),
-                            String.valueOf(userId), String.valueOf(quantity));
-                    if (rollbackResult != null && rollbackResult == 0) {
-                        redisRolledBack = true;
-                        log.warn("[秒杀写入管道补偿] Redis库存+购买标记+预订单缓存已原子恢复 - ticketId:{}, userId:{}, tempId:{}",
-                                ticketId, userId, tempId);
-                    } else {
-                        log.error("[秒杀写入管道补偿] Lua回滚脚本返回异常值:{}，降级逐条补偿 - tempId:{}", rollbackResult, tempId);
-                        rollbackSeckillRedisFull(ticketId, userId, quantity);
-                        redisRolledBack = true;
-                    }
-                } catch (Exception e) {
-                    log.error("[秒杀写入管道补偿] Lua回滚脚本执行异常，降级rollbackSeckillRedisFull - tempId:{}", tempId, e);
-                    rollbackSeckillRedisFull(ticketId, userId, quantity); // 内部自带逐条降级与日志
+                Long rollbackResult = executeSeckillRollbackIdempotent(ticketId, userId, quantity, tempId);
+                if (rollbackResult != null
+                        && (rollbackResult == 0L || rollbackResult == 1L || rollbackResult == 2L)) {
                     redisRolledBack = true;
+                    log.warn("[秒杀写入管道补偿] Redis库存回滚已确认 - result:{}, ticketId:{}, userId:{}, tempId:{}",
+                            rollbackResult, ticketId, userId, tempId);
+                } else {
+                    log.error("[秒杀写入管道补偿] Redis库存回滚未确认 - result:{}, ticketId:{}, userId:{}, tempId:{}，保留预订单行由超时补偿重试",
+                            rollbackResult, ticketId, userId, tempId);
                 }
             }
 
@@ -959,13 +958,16 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
                 rollbackPreOccupiedSeats(tempId, seatIds);
             }
 
-            // 3) 删除预订单行：覆盖半提交场景；删除失败时残留行由PreOrderTimeoutScheduler兜底
-            //    （调度器对秒杀票只释放座位+删行删缓存，不恢复MySQL库存，与本次补偿无双重归还风险）
-            try {
-                preOrderService.removeById(tempId);
-            } catch (Exception e) {
-                log.error("[秒杀写入管道补偿] 预订单行删除失败，残留行交由超时调度器兜底，需人工核对 - tempId:{}, error:{}",
-                        tempId, e.getMessage());
+            // 3) 删除预订单行：Redis回滚已确认时删除；回滚未确认时保留行，由超时调度器携带同一幂等Key重试
+            if (redisRolledBack) {
+                try {
+                    preOrderService.removeById(tempId);
+                } catch (Exception e) {
+                    log.error("[秒杀写入管道补偿] 预订单行删除失败，残留行交由超时调度器兜底 - tempId:{}, error:{}",
+                            tempId, e.getMessage());
+                }
+            } else {
+                log.warn("[秒杀写入管道补偿] Redis回滚未确认，保留预订单行等待超时补偿重试 - tempId:{}", tempId);
             }
 
             // 4) 写入FAILED排队结果：前端轮询立即感知失败，不再停留于"排队中"
@@ -2194,9 +2196,10 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
             String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
             String pendingPreOrderKey = RedisConstants.PENDING_PRE_ORDER + preOrderId;
             String idempotentDoneKey = "seckill:rollback:done:" + preOrderId;
+            String pendingKey = RedisConstants.Seckill.PENDING_KEY + ticketId;
 
             List<String> keys = java.util.Arrays.asList(
-                    stockKey, orderKey, pendingPreOrderKey, idempotentDoneKey);
+                    stockKey, orderKey, pendingPreOrderKey, idempotentDoneKey, pendingKey);
             Long result = stringRedisTemplate.execute(
                     seckillRollbackIdempotentScript,
                     keys,
@@ -2819,51 +2822,49 @@ public class TicketOrderServiceImpl extends ServiceImpl<TicketOrderMapper, Ticke
         }
     }
 
-    private void rollbackSeckillRedisFull(Long ticketId, Long userId, int quantity) {
+    /**
+     * 执行秒杀预占幂等回滚：与用户取消、超时取消共用 seckill_rollback_idempotent.lua
+     * 与 seckill:rollback:done:{preOrderId} 幂等凭证；网络超时后重试同一脚本，
+     * 已执行过的请求由幂等Key与购买标记识别，库存保持原值。
+     *
+     * @return 0=本次回滚 1=幂等命中 2=库存Key不存在；null=重试后仍未确认
+     */
+    private Long executeSeckillRollbackIdempotent(Long ticketId, Long userId, int quantity, String tempId) {
         String stockKey = RedisConstants.SECKILL_STOCK_KEY + ticketId;
         String orderKey = RedisConstants.SECKILL_ORDER_KEY + ticketId;
+        String pendingPreOrderKey = RedisConstants.PENDING_PRE_ORDER + tempId;
+        String idemKey = "seckill:rollback:done:" + tempId;
         String pendingKey = RedisConstants.Seckill.PENDING_KEY + ticketId;
-        String userValue = String.valueOf(userId);
-        String qtyStr = String.valueOf(quantity);
+        java.util.List<String> keys = java.util.Arrays.asList(
+                stockKey, orderKey, pendingPreOrderKey, idemKey, pendingKey);
 
-        String luaScript =
-                "local stock = redis.call('INCRBY', KEYS[1], ARGV[1]) " +
-                "redis.call('SREM', KEYS[2], ARGV[2]) " +
-                "redis.call('ZREM', KEYS[3], ARGV[2]) " +
-                "return stock";
-
-        try {
-            Long newStock = stringRedisTemplate.execute(
-                    new org.springframework.data.redis.core.script.DefaultRedisScript<>(luaScript, Long.class),
-                    java.util.Arrays.asList(stockKey, orderKey, pendingKey),
-                    qtyStr, userValue);
-            log.warn("[秒杀Redis完整补偿] MySQL扣减失败，已恢复库存+清除用户标记，ticketId:{}, userId:{}, 恢复数量:{}, 当前Redis库存:{}",
-                    ticketId, userId, quantity, newStock);
-        } catch (Exception ex) {
-            log.error("[秒杀Redis完整补偿] Lua原子补偿失败，降级逐条执行，ticketId:{}, userId:{}, quantity:{}",
-                    ticketId, userId, quantity, ex);
+        int maxAttempts = 3;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                Long newStock = stringRedisTemplate.opsForValue().increment(stockKey, quantity);
-                log.warn("[秒杀Redis补偿-降级] 已恢复库存，ticketId:{}, 当前Redis库存:{}", ticketId, newStock);
-            } catch (Exception ex2) {
-                log.error("[秒杀Redis补偿] 恢复库存失败，ticketId:{}, quantity:{}, error:{}",
-                        ticketId, quantity, ex2.getMessage(), ex2);
+                Long result = stringRedisTemplate.execute(
+                        seckillRollbackIdempotentScript,
+                        keys,
+                        String.valueOf(userId),
+                        String.valueOf(quantity));
+                if (result != null) {
+                    return result;
+                }
+                log.warn("[秒杀幂等回滚] 脚本返回空结果，准备重试 - attempt:{}/{}, tempId:{}, ticketId:{}, userId:{}",
+                        attempt, maxAttempts, tempId, ticketId, userId);
+            } catch (Exception e) {
+                log.warn("[秒杀幂等回滚] 脚本执行异常，准备重试 - attempt:{}/{}, tempId:{}, ticketId:{}, userId:{}, error:{}",
+                        attempt, maxAttempts, tempId, ticketId, userId, e.getMessage());
             }
-            try {
-                Long removed = stringRedisTemplate.opsForSet().remove(orderKey, userValue);
-                log.warn("[秒杀Redis补偿-降级] 已清除用户购买标记，ticketId:{}, userId:{}, removed:{}",
-                        ticketId, userId, removed);
-            } catch (Exception ex3) {
-                log.error("[秒杀Redis补偿] 清除用户购买标记失败，ticketId:{}, userId:{}, error:{}",
-                        ticketId, userId, ex3.getMessage(), ex3);
-            }
-            try {
-                stringRedisTemplate.opsForZSet().remove(pendingKey, userValue);
-            } catch (Exception ex4) {
-                log.error("[秒杀Redis补偿] 移除在途成员失败，ticketId:{}, userId:{}, error:{}",
-                        ticketId, userId, ex4.getMessage(), ex4);
+            if (attempt < maxAttempts) {
+                try {
+                    Thread.sleep(50L * attempt);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
             }
         }
+        return null;
     }
 
     /** 秒杀订单MQ在途消息计数：入队发送前自增，回调成功后自减，供入口积压检查使用 */

@@ -69,12 +69,6 @@ public class RedisConfig {
     }
 
     @Bean
-    public DefaultRedisScript<Long> seckillRollbackScript() {
-        log.info("[Redis初始化] 加载秒杀回滚Lua脚本: lua/seckill_rollback.lua");
-        return scriptFrom("lua/seckill_rollback.lua");
-    }
-
-    @Bean
     public DefaultRedisScript<Long> seckillRollbackIdempotentScript() {
         log.info("[Redis初始化] 加载秒杀幂等回滚Lua脚本: lua/seckill_rollback_idempotent.lua");
         return scriptFrom("lua/seckill_rollback_idempotent.lua");

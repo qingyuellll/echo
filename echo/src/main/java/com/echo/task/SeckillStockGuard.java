@@ -14,13 +14,14 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 /**
- * 秒杀库存key周期守卫
+ * 秒杀Key周期守卫
  * <p>
- * 职责：活动进行中但库存key缺失时，按固定节奏完成SETNX原子重建，让秒杀入口保持对MySQL零访问。
- * 覆盖三种key缺失场景：Redis重启清空、库存key TTL意外过期、活动发布后管理端预热遗漏。
- * 入口对key缺失的请求返回"活动准备中"，重建完成后下一次请求恢复正常，最迟一个守卫周期（20秒）。
+ * 职责：活动进行中但库存Key或已购集合Key缺失时，按固定节奏从MySQL快照完成Lua重建，让秒杀入口保持对MySQL零访问。
+ * 覆盖三类缺失场景：Redis重启清空、Key TTL意外过期、活动发布后管理端预热遗漏。
+ * 入口对Key缺失的请求返回"活动准备中"，重建完成后下一次请求恢复正常，最迟一个守卫周期（20秒）。
  * <p>
- * 并发安全：preloadSeckillStock内部为SETNX原子写入，多实例同时触发时也只有一个实例成功建key。
+ * 并发安全：preloadSeckillStock通过 seckill_rebuild.lua 原子重建：库存Key仅在缺失时写入，
+ * 已购集合对有效订单用户与在途预订单用户执行幂等SADD，多实例同时触发保持同一结果。
  * 调度隔离：本任务运行在spring.task.scheduling调度线程池上（pool.size=4），与秒杀队列消费、
  * 预订单超时补偿、秒杀对账各自独占线程，互不阻塞。
  *
@@ -30,7 +31,7 @@ import java.util.List;
 @Component
 public class SeckillStockGuard {
 
-    /** 守卫间隔（毫秒）：Redis重启后最迟一个周期完成库存key重建 */
+    /** 守卫间隔（毫秒）：Redis重启后最迟一个周期完成库存Key与已购集合Key重建 */
     private static final long GUARD_INTERVAL_MS = 20000;
 
     @Resource
@@ -40,7 +41,7 @@ public class SeckillStockGuard {
     private StringRedisTemplate stringRedisTemplate;
 
     /**
-     * 扫描进行中的秒杀票，对缺失库存key的票种执行SETNX预热
+     * 扫描进行中的秒杀票，库存Key或已购集合Key缺失时执行MySQL快照重建
      */
     @Scheduled(fixedDelay = GUARD_INTERVAL_MS)
     public void guardSeckillStockKeys() {

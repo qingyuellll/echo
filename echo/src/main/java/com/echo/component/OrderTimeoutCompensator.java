@@ -232,7 +232,8 @@ public class OrderTimeoutCompensator {
                 stockKey,
                 com.echo.utils.RedisConstants.SECKILL_ORDER_KEY + ticketId,
                 com.echo.utils.RedisConstants.PENDING_PRE_ORDER + tempId,
-                "seckill:rollback:done:" + tempId
+                "seckill:rollback:done:" + tempId,
+                com.echo.utils.RedisConstants.Seckill.PENDING_KEY + ticketId
         );
         Long result = stringRedisTemplate.execute(
                 seckillRollbackIdempotentScript,

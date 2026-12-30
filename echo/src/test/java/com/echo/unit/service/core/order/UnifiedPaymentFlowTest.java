@@ -1,6 +1,7 @@
 package com.echo.unit.service.core.order;
 
 import com.baomidou.mybatisplus.extension.conditions.update.UpdateChainWrapper;
+import com.echo.constants.AppMessages;
 import com.echo.dto.Result;
 import com.echo.dto.UserDTO;
 import com.echo.entity.PreOrder;
@@ -293,6 +294,21 @@ class UnifiedPaymentFlowTest {
         }
 
         verify(preOrderService, atMost(1)).save(any(PreOrder.class));
+    }
+
+    @Test
+    @DisplayName("2.1 seckillTicket - 秒杀票每人限购1张，多个座位请求在入口被拒绝")
+    @org.junit.jupiter.api.Order(2)
+    void seckillTicket_MultipleSeats_ShouldBeRejected() {
+        Ticket ticket = createTestTicket(true);
+        when(ticketService.getById(2001L)).thenReturn(ticket);
+        when(stringRedisTemplate.hasKey(anyString())).thenReturn(true);
+
+        Result<?> result = ticketOrderService.seckillTicket(2001L, Arrays.asList(5001L, 5002L));
+
+        assertFalse(result.getSuccess());
+        assertEquals(AppMessages.ORDER_SECKILL_LIMIT_1, result.getMsg());
+        verify(rocketMQTemplate, never()).asyncSend(anyString(), any(org.springframework.messaging.Message.class), any());
     }
 
     @Test
